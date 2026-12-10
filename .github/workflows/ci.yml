@@ -17,3 +17,23 @@ jobs:
       - run: mix verify
       - run: python3 clients/python/test_client.py
       - run: make -C c_src && ./c_src/helix_crc_test
+  typescript-client:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: clients/typescript
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Smoke-test the built client
+        run: |
+          node -e 'const assert = require("node:assert/strict");
+          const { crc32c, HelixClient } = require("./dist/client.js");
+          assert.equal(crc32c(Buffer.from("123456789")), 0xe3069283);
+          assert.equal(typeof HelixClient, "function");'
