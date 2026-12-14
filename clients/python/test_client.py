@@ -2,11 +2,31 @@
 Unit and integration tests for the Helix Python client.
 """
 
+import socket
 import unittest
-from helix_client import crc32c, MAGIC, VERSION, OP_PING
+from helix_client import HelixClient, crc32c, MAGIC, VERSION, OP_PING
 
 
 class TestHelixClient(unittest.TestCase):
+    def test_connect_ipv6_loopback(self):
+        if not socket.has_ipv6:
+            self.skipTest("IPv6 is unavailable")
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as listener:
+            try:
+                listener.bind(("::1", 0))
+            except OSError as exc:
+                self.skipTest(f"IPv6 loopback cannot be bound: {exc}")
+            listener.settimeout(2)
+            listener.listen(1)
+            with HelixClient("::1", listener.getsockname()[1], timeout=2) as client:
+                peer, _ = listener.accept()
+                with peer:
+                    self.assertEqual(client.sock.family, socket.AF_INET6)
+                    self.assertEqual(client.sock.gettimeout(), 2)
+                    self.assertTrue(client.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+                    self.assertIs(client.connect(), client)
+            self.assertIsNone(client.sock)
+
     def test_crc32c_castagnoli(self):
         # Known standard test vectors for CRC-32C
         self.assertEqual(crc32c(b"123456789"), 0xE3069283)

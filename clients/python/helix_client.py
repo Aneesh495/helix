@@ -57,11 +57,9 @@ class HelixClient:
     def connect(self) -> "HelixClient":
         if self.sock is not None:
             return self
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         try:
-            sock.settimeout(self.timeout)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.connect((self.host, self.port))
         except BaseException:
             sock.close()
             raise
