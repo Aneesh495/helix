@@ -21,3 +21,7 @@ priv/wal/
 *~
 .idea/
 .vscode/
+
+# Python client bytecode
+__pycache__/
+*.py[cod]
