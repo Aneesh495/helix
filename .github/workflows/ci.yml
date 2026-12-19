@@ -10,6 +10,13 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
+      - name: Reject tracked Python bytecode
+        run: |
+          tracked="$(git ls-files -- '*.pyc' '*.pyo' ':(glob)**/__pycache__/**')"
+          if [ -n "$tracked" ]; then
+            printf 'Generated Python artifacts must not be tracked:\n%s\n' "$tracked"
+            exit 1
+          fi
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '25.3'
