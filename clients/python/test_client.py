@@ -3,8 +3,10 @@ Unit and integration tests for the Helix Python client.
 """
 
 import socket
+import struct
+from unittest.mock import Mock
 import unittest
-from helix_client import HelixClient, crc32c, MAGIC, VERSION, OP_PING
+from helix_client import HelixClient, crc32c, MAGIC, VERSION, OP_PING, OP_PONG
 
 
 class TestHelixClient(unittest.TestCase):
@@ -26,6 +28,26 @@ class TestHelixClient(unittest.TestCase):
                     self.assertTrue(client.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
                     self.assertIs(client.connect(), client)
             self.assertIsNone(client.sock)
+
+    def test_response_header_rejects_wrong_version_or_correlation(self):
+        for version, correlation in ((2, 1), (1, 2)):
+            with self.subTest(version=version, correlation=correlation):
+                client = HelixClient()
+                sock = Mock(spec=socket.socket)
+                client.sock = sock
+                sock.recv.return_value = struct.pack(">4sBHQII", MAGIC, version, OP_PONG, correlation, 0, 0)
+                with self.assertRaisesRegex(ValueError, "version|correlation"):
+                    client.ping()
+                self.assertIsNone(client.sock)
+                sock.close.assert_called_once()
+
+    def test_matching_response_header_succeeds(self):
+        client = HelixClient()
+        sock = Mock(spec=socket.socket)
+        client.sock = sock
+        sock.recv.return_value = struct.pack(">4sBHQII", MAGIC, VERSION, OP_PONG, 1, 0, 0)
+        self.assertEqual(client.ping(), {"status": "ok"})
+        self.assertIs(client.sock, sock)
 
     def test_crc32c_castagnoli(self):
         # Known standard test vectors for CRC-32C

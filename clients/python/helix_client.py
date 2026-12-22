@@ -121,6 +121,13 @@ class HelixClient:
         if resp_magic != MAGIC:
             raise ValueError(f"Invalid magic received: {resp_magic}")
 
+        if resp_ver != VERSION:
+            self.close()
+            raise ValueError(f"Invalid response version: {resp_ver}")
+        if resp_corr != corr:
+            self.close()
+            raise ValueError(f"Mismatched response correlation ID: {resp_corr}")
+
         resp_payload = self._recv_exact(resp_len) if resp_len > 0 else b""
 
         if crc32c(resp_payload) != resp_crc:
