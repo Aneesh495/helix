@@ -41,6 +41,30 @@ class TestHelixClient(unittest.TestCase):
                 self.assertIsNone(client.sock)
                 sock.close.assert_called_once()
 
+    def test_bad_frame_or_transport_failure_discards_connection(self):
+        for header, body, error in (
+            (struct.pack(">4sBHQII", b"BAD!", 1, OP_PONG, 1, 0, 0), b"", ValueError),
+            (struct.pack(">4sBHQII", MAGIC, 1, OP_PONG, 1, 3, 0), b"bad", ValueError),
+            (b"", b"", ConnectionResetError),
+        ):
+            with self.subTest(header=header):
+                client = HelixClient()
+                sock = Mock(spec=socket.socket)
+                client.sock = sock
+                sock.recv.side_effect = [header, body]
+                with self.assertRaises(error):
+                    client.ping()
+                self.assertIsNone(client.sock)
+                sock.close.assert_called_once()
+        client = HelixClient()
+        sock = Mock(spec=socket.socket)
+        client.sock = sock
+        sock.sendall.side_effect = TimeoutError("send timed out")
+        with self.assertRaises(TimeoutError):
+            client.ping()
+        self.assertIsNone(client.sock)
+        sock.close.assert_called_once()
+
     def test_matching_response_header_succeeds(self):
         client = HelixClient()
         sock = Mock(spec=socket.socket)

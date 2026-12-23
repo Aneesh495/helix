@@ -112,26 +112,29 @@ class HelixClient:
 
         # Header: Magic(4) | Version(1) | Opcode(2) | CorrID(8) | PayloadLen(4) | CRC(4)
         header = struct.pack(">4sBHQII", MAGIC, VERSION, opcode, corr, payload_len, crc)
-        self.sock.sendall(header + payload_bytes)
+        try:
+            self.sock.sendall(header + payload_bytes)
 
-        # Receive Response Header
-        resp_hdr = self._recv_exact(HEADER_LEN)
-        resp_magic, resp_ver, resp_op, resp_corr, resp_len, resp_crc = struct.unpack(">4sBHQII", resp_hdr)
+            # Receive Response Header
+            resp_hdr = self._recv_exact(HEADER_LEN)
+            resp_magic, resp_ver, resp_op, resp_corr, resp_len, resp_crc = struct.unpack(">4sBHQII", resp_hdr)
 
-        if resp_magic != MAGIC:
-            raise ValueError(f"Invalid magic received: {resp_magic}")
+            if resp_magic != MAGIC:
+                raise ValueError(f"Invalid magic received: {resp_magic}")
 
-        if resp_ver != VERSION:
+            if resp_ver != VERSION:
+                raise ValueError(f"Invalid response version: {resp_ver}")
+            if resp_corr != corr:
+                raise ValueError(f"Mismatched response correlation ID: {resp_corr}")
+
+            resp_payload = self._recv_exact(resp_len) if resp_len > 0 else b""
+
+            if crc32c(resp_payload) != resp_crc:
+                raise ValueError("Response CRC-32C verification failed")
+
+        except (OSError, ValueError):
             self.close()
-            raise ValueError(f"Invalid response version: {resp_ver}")
-        if resp_corr != corr:
-            self.close()
-            raise ValueError(f"Mismatched response correlation ID: {resp_corr}")
-
-        resp_payload = self._recv_exact(resp_len) if resp_len > 0 else b""
-
-        if crc32c(resp_payload) != resp_crc:
-            raise ValueError("Response CRC-32C verification failed")
+            raise
 
         if resp_len > 0:
             import pickle
