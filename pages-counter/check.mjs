@@ -20,14 +20,17 @@ for(const viewport of [{width:1280,height:800},{width:360,height:780}]){
   assert.deepEqual(await (await page.request.get(new URL("cases.json",base).href)).json(),expected);
   for(const i of [0,17,40,80]){
     await page.locator("#case").selectOption(String(i));
+    await page.getByText(`Example ${i+1} of 81 · native receipt`,{exact:true}).waitFor();
     assert.deepEqual(await page.locator("#cards strong").allTextContents(),expected[i].slice(3).map(String));
     for(let k=0;k<4;k++)assert.deepEqual(await page.locator("#rows tr").nth(k).locator("td").allTextContents(),expected[i].slice(0,3).map(v=>String(v[k])));
   }
   assert(await page.locator("#next").isDisabled());
   await page.getByRole("button",{name:"Reset"}).click();
+  await page.getByText("Example 1 of 81 · native receipt",{exact:true}).waitFor();
   assert.equal(await page.locator("#case").inputValue(),"0");
   assert(await page.locator("#previous").isDisabled());
   await page.getByRole("button",{name:"Next"}).click();
+  await page.getByText("Example 2 of 81 · native receipt",{exact:true}).waitFor();
   assert.equal(await page.locator("#case").inputValue(),"1");
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
   assert.deepEqual(errors,[]);
