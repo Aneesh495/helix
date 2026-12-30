@@ -14,7 +14,9 @@ for(const viewport of [{width:1280,height:800},{width:360,height:780}]){
   const page=await browser.newPage({viewport});
   const errors=[];page.on("pageerror",e=>errors.push(e.message));
   await page.goto(base);
-  await page.locator("#case option").first().waitFor();
+  await page.getByText("Example 1 of 81 · native receipt",{exact:true}).waitFor();
+  assert.equal(await page.locator("#case option").count(),81);
+  assert(await page.locator("#case").isVisible());
   assert.deepEqual(await (await page.request.get(new URL("cases.json",base).href)).json(),expected);
   for(const i of [0,17,40,80]){
     await page.locator("#case").selectOption(String(i));
