@@ -64,11 +64,11 @@ for(const viewport of [{width:1280,height:800},{width:360,height:780}]){
     for(let k=0;k<4;k++)assert.deepEqual(await page.locator("#rows tr").nth(k).locator("td").allTextContents(),expected[i].slice(0,3).map(v=>String(v[k])));
   }
   assert(await page.locator("#next").isDisabled());
-  await page.getByRole("button",{name:"Reset"}).click();
+  await page.getByRole("button",{name:"Reset",exact:true}).click();
   await page.getByText("Example 1 of 81 · native receipt",{exact:true}).waitFor();
   assert.equal(await page.locator("#case").inputValue(),"0");
   assert(await page.locator("#previous").isDisabled());
-  await page.getByRole("button",{name:"Next"}).click();
+  await page.getByRole("button",{name:"Next",exact:true}).click();
   await page.getByText("Example 2 of 81 · native receipt",{exact:true}).waitFor();
   assert.equal(await page.locator("#case").inputValue(),"1");
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
