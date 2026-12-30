@@ -29,11 +29,16 @@ defmodule Helix.CRDT.CausalContext do
   """
   @spec next_dot(t(), node_id()) :: {dot(), t()}
   def next_dot(%__MODULE__{} = cc, node_id) do
-    cur_max = Map.get(cc.max_dots, node_id, 0)
-    next_counter = cur_max + 1
-    dot = {node_id, next_counter}
-    new_max = Map.put(cc.max_dots, node_id, next_counter)
-    {dot, %{cc | max_dots: new_max}}
+    # The contiguous frontier is not necessarily the greatest observed dot.
+    # Never reuse a sparse dot or claim unobserved holes as contiguous.
+    highest =
+      Enum.reduce(cc.sparse_dots, Map.get(cc.max_dots, node_id, 0), fn
+        {^node_id, counter}, acc -> max(acc, counter)
+        _, acc -> acc
+      end)
+
+    next_counter = highest + 1
+    {{node_id, next_counter}, add_dot(cc, node_id, next_counter)}
   end
 
   @doc """
