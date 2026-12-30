@@ -1,0 +1,68 @@
+name: Helix counter algebra Pages
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  native-browser:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '25.3'
+          elixir-version: '1.15.8'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Native counter examples
+        run: |
+          mkdir build-counter
+          elixir -r lib/helix/crdt/type.ex -r lib/helix/crdt/pn_counter.ex pages-counter/generate.exs
+          cp pages-counter/{index.html,style.css,app.mjs} build-counter/
+      - name: Browser acceptance
+        run: |
+          npm install --no-save --package-lock=false playwright@1.51.1
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8033 --bind 127.0.0.1 --directory build-counter &
+          node pages-counter/check.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build-counter
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-counter-receipts
+          path: build-counter/cases.json
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: native-browser
+    runs-on: ubuntu-22.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
+  production-browser:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: deploy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-counter-receipts
+          path: build-counter
+      - name: Verify public exact native receipts
+        run: |
+          npm install --no-save --package-lock=false playwright@1.51.1
+          npx playwright install --with-deps chromium
+          node pages-counter/check.mjs https://aneesh495.github.io/helix/
