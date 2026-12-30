@@ -24,6 +24,33 @@ jobs:
       - run: mix verify
       - run: python3 clients/python/test_client.py
       - run: make -C c_src && ./c_src/helix_crc_test
+      - name: Reproduce and exercise isolated delta algebra source
+        run: |
+          python3 scripts/package_delta_source.py "$RUNNER_TEMP/helix-delta.tar"
+          python3 scripts/package_delta_source.py "$RUNNER_TEMP/helix-delta-again.tar"
+          cmp "$RUNNER_TEMP/helix-delta.tar" "$RUNNER_TEMP/helix-delta-again.tar"
+          mkdir "$RUNNER_TEMP/helix-delta-detached"
+          tar xf "$RUNNER_TEMP/helix-delta.tar" -C "$RUNNER_TEMP/helix-delta-detached"
+          cd "$RUNNER_TEMP/helix-delta-detached"
+          python3 - <<'PY'
+          import hashlib, json, pathlib
+          expected = json.loads(pathlib.Path("MANIFEST.json").read_text())
+          actual = {p.as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in pathlib.Path(".").rglob("*")
+                    if p.is_file() and p.name != "MANIFEST.json"}
+          assert actual == expected and len(actual) == 10
+          print("All ten standalone source files exactly bound")
+          PY
+          python3 scripts/package_delta_source.py "$RUNNER_TEMP/helix-delta-relocated.tar"
+          cmp "$RUNNER_TEMP/helix-delta.tar" "$RUNNER_TEMP/helix-delta-relocated.tar"
+          cd "$RUNNER_TEMP"
+          elixir "$RUNNER_TEMP/helix-delta-detached/scripts/verify_delta_source.exs"
+      - name: Preserve isolated delta source
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-delta-crdt-source
+          path: ${{ runner.temp }}/helix-delta.tar
+          if-no-files-found: error
   typescript-client:
     runs-on: ubuntu-22.04
     defaults:

@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: erlef/setup-beam@v1
         with:
           otp-version: '25.3'
@@ -21,7 +23,8 @@ jobs:
         run: |
           mkdir build-counter
           elixir -r lib/helix/crdt/type.ex -r lib/helix/crdt/pn_counter.ex pages-counter/generate.exs
-          cp pages-counter/{index.html,style.css,app.mjs} build-counter/
+          elixir -r lib/helix/crdt/type.ex -r lib/helix/crdt/causal_context.ex -r lib/helix/crdt/aw_set.ex pages-counter/generate_set.exs
+          cp pages-counter/{index.html,style.css,app.mjs,set.mjs} build-counter/
       - name: Browser acceptance
         run: |
           npm install --no-save --package-lock=false playwright@1.51.1
@@ -34,7 +37,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: native-counter-receipts
-          path: build-counter/cases.json
+          path: |
+            build-counter/cases.json
+            build-counter/set-cases.json
   deploy:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: native-browser

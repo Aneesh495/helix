@@ -13,6 +13,8 @@
 
 ---
 
+The [native CRDT browser](https://aneesh495.github.io/helix/) displays independently verified Elixir counter joins and observed-remove set delivery examples without starting a networked cluster. The [isolated delta source kit](docs/DELTA_ALGEBRA_SOURCE.md) provides the pure native algebra, regression tests and literal event-history oracle for relocated execution.
+
 ## Architectural Topology
 
 ```
