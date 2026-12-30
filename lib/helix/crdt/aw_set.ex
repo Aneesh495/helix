@@ -65,12 +65,17 @@ defmodule Helix.CRDT.AWSet do
     new_dots = MapSet.new([dot])
     new_elements = Map.put(set.elements, element, new_dots)
 
-    delta = %{
-      elements: %{element => new_dots},
-      causal_context: CausalContext.add_dot(CausalContext.new(), elem(dot, 0), elem(dot, 1))
-    }
+    # A replacement add removes every previously observed dot for this
+    # element. Its delta must carry that causal evidence as well as the new dot.
+    delta_cc =
+      Enum.reduce(Map.get(set.elements, element, MapSet.new()), CausalContext.new(), fn {n, c}, acc ->
+        CausalContext.add_dot(acc, n, c)
+      end)
+      |> CausalContext.add_dot(elem(dot, 0), elem(dot, 1))
 
-    %{set | elements: new_elements, causal_context: new_cc, delta: delta}
+    delta = %{elements: %{element => new_dots}, causal_context: delta_cc}
+
+    %{set | elements: new_elements, causal_context: new_cc, delta: buffer_delta(set.delta, delta)}
   end
 
   @doc """
@@ -94,7 +99,7 @@ defmodule Helix.CRDT.AWSet do
         causal_context: delta_cc
       }
 
-      %{set | elements: new_elements, delta: delta}
+      %{set | elements: new_elements, delta: buffer_delta(set.delta, delta)}
     else
       set
     end
@@ -152,7 +157,17 @@ defmodule Helix.CRDT.AWSet do
       end)
 
     new_cc = CausalContext.merge(s1.causal_context, cc2)
-    %{s1 | elements: new_elements, causal_context: new_cc, delta: nil}
+    %{s1 | elements: new_elements, causal_context: new_cc}
+  end
+
+  defp buffer_delta(nil, delta), do: delta
+
+  # A batch of local delta-states is itself their join. Keeping the whole
+  # pending join makes arbitrary mutation batches replay like a full state.
+  defp buffer_delta(previous, delta) do
+    base = %__MODULE__{elements: previous.elements, causal_context: previous.causal_context}
+    joined = merge_internal(base, delta.elements, delta.causal_context)
+    %{elements: joined.elements, causal_context: joined.causal_context}
   end
 
   @doc """

@@ -41,7 +41,7 @@ defmodule Helix.CRDT.PNCounter do
   Increments the counter for the given node.
   """
   @spec increment(t(), node_id(), pos_integer()) :: t()
-  def increment(%__MODULE__{} = counter, node_id, amount \\ 1) when amount > 0 do
+  def increment(%__MODULE__{} = counter, node_id, amount \\ 1) when is_integer(amount) and amount > 0 do
     current = Map.get(counter.pos, node_id, 0)
     updated = current + amount
     new_pos = Map.put(counter.pos, node_id, updated)
@@ -51,14 +51,14 @@ defmodule Helix.CRDT.PNCounter do
       neg: %{}
     }
 
-    %{counter | pos: new_pos, delta: delta}
+    %{counter | pos: new_pos, delta: buffer_delta(counter.delta, delta)}
   end
 
   @doc """
   Decrements the counter for the given node.
   """
   @spec decrement(t(), node_id(), pos_integer()) :: t()
-  def decrement(%__MODULE__{} = counter, node_id, amount \\ 1) when amount > 0 do
+  def decrement(%__MODULE__{} = counter, node_id, amount \\ 1) when is_integer(amount) and amount > 0 do
     current = Map.get(counter.neg, node_id, 0)
     updated = current + amount
     new_neg = Map.put(counter.neg, node_id, updated)
@@ -68,7 +68,7 @@ defmodule Helix.CRDT.PNCounter do
       neg: %{node_id => updated}
     }
 
-    %{counter | neg: new_neg, delta: delta}
+    %{counter | neg: new_neg, delta: buffer_delta(counter.delta, delta)}
   end
 
   @doc """
@@ -79,13 +79,24 @@ defmodule Helix.CRDT.PNCounter do
   def merge(%__MODULE__{} = c1, %__MODULE__{} = c2) do
     new_pos = Map.merge(c1.pos, c2.pos, fn _k, v1, v2 -> max(v1, v2) end)
     new_neg = Map.merge(c1.neg, c2.neg, fn _k, v1, v2 -> max(v1, v2) end)
-    %{c1 | pos: new_pos, neg: new_neg, delta: nil}
+    %{c1 | pos: new_pos, neg: new_neg}
   end
 
   def merge(%__MODULE__{} = c, %{pos: p2, neg: n2}) do
     new_pos = Map.merge(c.pos, p2, fn _k, v1, v2 -> max(v1, v2) end)
     new_neg = Map.merge(c.neg, n2, fn _k, v1, v2 -> max(v1, v2) end)
-    %{c | pos: new_pos, neg: new_neg, delta: nil}
+    %{c | pos: new_pos, neg: new_neg}
+  end
+
+  # Join every unflushed coordinate, including opposite signs and nodes.
+  # Incoming joins do not discard the sender's still-unflushed local buffer.
+  defp buffer_delta(nil, delta), do: delta
+
+  defp buffer_delta(previous, delta) do
+    %{
+      pos: Map.merge(previous.pos, delta.pos, fn _, a, b -> max(a, b) end),
+      neg: Map.merge(previous.neg, delta.neg, fn _, a, b -> max(a, b) end)
+    }
   end
 
   @doc """
