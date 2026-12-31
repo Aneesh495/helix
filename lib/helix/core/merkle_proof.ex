@@ -71,45 +71,81 @@ defmodule Helix.Core.MerkleProof do
   """
   @spec verify(t(), binary()) :: {:ok, binary()} | {:error, atom()}
   def verify(%__MODULE__{} = proof, expected_root_hash) do
-    target_start_hash =
-      cond do
-        proof.non_membership and proof.conflicting_path != nil ->
-          if proof.conflicting_path == proof.key_path do
-            :invalid_exclusion
-          else
-            SMT.compute_leaf_hash(proof.conflicting_path, proof.conflicting_val_hash)
-          end
-
-        proof.non_membership ->
-          SMT.empty_hash()
-
-        true ->
-          SMT.compute_leaf_hash(proof.key_path, proof.value_hash)
-      end
-
-    if target_start_hash == :invalid_exclusion do
-      {:error, :invalid_exclusion_proof}
-    else
-      ascending_siblings = Enum.reverse(proof.siblings)
-
+    with true <- hash?(expected_root_hash) and hash?(proof.root_hash),
+         true <- is_binary(proof.key) and hash?(proof.key_path),
+         true <- SMT.hash_key(proof.key) == proof.key_path,
+         {:ok, depth} <- validate_siblings(proof.siblings, proof.key_path, 0),
+         {:ok, start_hash} <- claim_hash(proof, depth) do
       computed_root =
-        Enum.reduce(ascending_siblings, target_start_hash, fn {side, sibling_hash},
-                                                              current_hash ->
-          case side do
-            :right ->
-              :crypto.hash(:sha256, <<2::8>> <> current_hash <> sibling_hash)
+        proof.siblings
+        |> Enum.reverse()
+        |> Enum.reduce(start_hash, fn
+          {:right, sibling_hash}, current_hash ->
+            :crypto.hash(:sha256, <<2::8>> <> current_hash <> sibling_hash)
 
-            :left ->
-              :crypto.hash(:sha256, <<2::8>> <> sibling_hash <> current_hash)
-          end
+          {:left, sibling_hash}, current_hash ->
+            :crypto.hash(:sha256, <<2::8>> <> sibling_hash <> current_hash)
         end)
 
-      if computed_root == expected_root_hash do
+      if computed_root == expected_root_hash and proof.root_hash == expected_root_hash do
         {:ok, computed_root}
       else
         {:error, :root_hash_mismatch}
       end
+    else
+      false -> {:error, :invalid_proof}
+      {:error, _reason} = error -> error
     end
+  end
+
+  def verify(_proof, _expected_root_hash), do: {:error, :invalid_proof}
+
+  defp hash?(hash), do: is_binary(hash) and byte_size(hash) == 32
+
+  defp validate_siblings([], _path, depth), do: {:ok, depth}
+
+  defp validate_siblings([{side, sibling_hash} | rest], path, depth) when depth < 256 do
+    expected_side = if SMT.get_bit(path, depth) == 0, do: :right, else: :left
+
+    if side == expected_side and hash?(sibling_hash) do
+      validate_siblings(rest, path, depth + 1)
+    else
+      {:error, :invalid_proof}
+    end
+  end
+
+  defp validate_siblings(_siblings, _path, _depth), do: {:error, :invalid_proof}
+
+  defp claim_hash(%{non_membership: false} = proof, _depth) do
+    if is_nil(proof.conflicting_path) and is_nil(proof.conflicting_val_hash) and
+         hash?(proof.value_hash) and SMT.hash_value(proof.value) == proof.value_hash do
+      {:ok, SMT.compute_leaf_hash(proof.key_path, proof.value_hash)}
+    else
+      {:error, :invalid_proof}
+    end
+  end
+
+  defp claim_hash(%{non_membership: true, value: nil, value_hash: nil} = proof, depth) do
+    cond do
+      is_nil(proof.conflicting_path) and is_nil(proof.conflicting_val_hash) ->
+        {:ok, SMT.empty_hash()}
+
+      hash?(proof.conflicting_path) and hash?(proof.conflicting_val_hash) and
+        proof.conflicting_path != proof.key_path and
+          same_prefix?(proof.conflicting_path, proof.key_path, depth) ->
+        {:ok, SMT.compute_leaf_hash(proof.conflicting_path, proof.conflicting_val_hash)}
+
+      true ->
+        {:error, :invalid_exclusion_proof}
+    end
+  end
+
+  defp claim_hash(_proof, _depth), do: {:error, :invalid_proof}
+
+  defp same_prefix?(left, right, depth) do
+    <<left_prefix::bitstring-size(depth), _::bitstring>> = left
+    <<right_prefix::bitstring-size(depth), _::bitstring>> = right
+    left_prefix == right_prefix
   end
 
   defp collect_proof_path(:empty, _key_path, _depth) do
