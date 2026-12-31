@@ -374,12 +374,14 @@ defmodule Helix.Consensus.Replica do
     end
   end
 
-  defp handle_consensus_message({:commit, _from, inst_id, cmd, seq, deps}, state) do
+  defp handle_consensus_message({:commit, from, inst_id, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
 
-    # Learning a final value is idempotent. A later or inconsistent message
-    # cannot replace an already finalized command or enqueue it again.
-    if local_inst != nil and local_inst.status in [:committed, :executed] do
+    # Learn only from configured peers, using the same fixed membership as
+    # vote replies. This is an identity check, not transport authentication.
+    # An already finalized command is immutable and never enqueued twice.
+    if from not in state.peers or
+         (local_inst != nil and local_inst.status in [:committed, :executed]) do
       {:noreply, state}
     else
       new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
