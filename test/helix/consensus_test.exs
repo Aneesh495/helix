@@ -52,6 +52,56 @@ defmodule Helix.ConsensusTest do
       assert MapSet.member?(deps2, id1) == true
       assert seq2 == 2
     end
+    test "repeated phase records leave one footprint and prune fully" do
+      id = {"node1", 1}
+      other = {"node2", 1}
+      cmd = Types.make_command("repeat", [{:write, "x", 1}, {:read, "y"}])
+      probe = Types.make_command("probe", [{:read, "x"}, {:write, "y", 2}])
+      d0 = ConflictDetector.new()
+      d1 = ConflictDetector.record(d0, id, cmd, 2)
+      d2 = ConflictDetector.record(d1, id, cmd, 5)
+      d3 = ConflictDetector.record(d2, id, cmd, 5)
+      assert d2 == d3
+      assert ConflictDetector.find_conflicts(d3, probe, other) == {MapSet.new([id]), 6}
+      assert ConflictDetector.find_conflicts(d1, probe, other) == {MapSet.new([id]), 3}
+
+      pruned = ConflictDetector.prune(d3, id, cmd)
+      assert ConflictDetector.find_conflicts(pruned, probe, other) == {MapSet.new(), 1}
+      assert pruned.key_readers == %{}
+      assert pruned.key_writers == %{}
+      assert pruned.instance_seqs == %{}
+    end
+
+    test "replacement removes obsolete keys without removing other instances" do
+      id = {"node1", 1}
+      other = {"node2", 1}
+      old = Types.make_command("old", [{:write, "x", 1}])
+      new = Types.make_command("new", [{:read, "y"}])
+      read_x = Types.make_command("rx", [{:read, "x"}])
+      write_y = Types.make_command("wy", [{:write, "y", 2}])
+      d = ConflictDetector.new()
+          |> ConflictDetector.record(id, old, 2)
+          |> ConflictDetector.record(other, old, 4)
+          |> ConflictDetector.record(id, new, 9)
+      assert ConflictDetector.find_conflicts(d, read_x, {"node3", 1}) == {MapSet.new([other]), 5}
+      assert ConflictDetector.find_conflicts(d, write_y, {"node3", 1}) == {MapSet.new([id]), 10}
+
+      pruned = ConflictDetector.prune(d, id, old)
+      assert ConflictDetector.find_conflicts(pruned, write_y, {"node3", 1}) == {MapSet.new(), 1}
+      assert ConflictDetector.find_conflicts(pruned, read_x, {"node3", 1}) == {MapSet.new([other]), 5}
+    end
+
+    test "duplicate input keys and no-op replacements leave no stale footprint" do
+      id = {"node1", 1}
+      cmd = %{read_keys: ["x", "x"], write_keys: ["y", "y"]}
+      probe = %{read_keys: ["y"], write_keys: ["x"]}
+      d = ConflictDetector.record(ConflictDetector.new(), id, cmd, 3)
+      assert length(d.key_readers["x"]) == 1
+      assert length(d.key_writers["y"]) == 1
+      assert ConflictDetector.find_conflicts(d, probe, {"other", 1}) == {MapSet.new([id]), 4}
+      cleared = ConflictDetector.record(d, id, nil, 5)
+      assert ConflictDetector.find_conflicts(cleared, probe, {"other", 1}) == {MapSet.new(), 1}
+    end
   end
 
   describe "Single-Node Replica" do
