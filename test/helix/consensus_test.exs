@@ -208,6 +208,20 @@ defmodule Helix.ConsensusTest do
       Replica.deliver_message(replica, {:commit, "n2", id, cmd, seq, deps})
       assert Replica.get_instance(replica, id) == original
       refute_receive {:enqueue_committed, ^id, _, _, _}, 20
+
+      # Exercise the terminal executed representation directly; this replica
+      # does not itself receive execution-queue completion notifications.
+      executed = Helix.Consensus.Instance.transition_to_executed(original)
+      :sys.replace_state(replica, fn state ->
+        %{state | instances: Map.put(state.instances, id, executed)}
+      end)
+      Replica.deliver_message(replica, {:preaccept, "n2", id, ballot, changed, 93, MapSet.new()})
+      assert Replica.get_instance(replica, id) == executed
+      Replica.deliver_message(replica, {:accept, "n2", id, ballot, changed, 94, MapSet.new()})
+      assert Replica.get_instance(replica, id) == executed
+      Replica.deliver_message(replica, {:commit, "n2", id, cmd, seq, deps})
+      assert Replica.get_instance(replica, id) == executed
+      refute_receive {:enqueue_committed, ^id, _, _, _}, 20
     end
   end
 
