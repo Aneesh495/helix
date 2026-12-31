@@ -161,7 +161,9 @@ defmodule Helix.Consensus.Replica do
   defp handle_consensus_message({:preaccept, from, inst_id, ballot, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
 
-    if local_inst == nil or Ballot.dominates?(ballot, local_inst.ballot) do
+    if local_inst == nil or
+         (local_inst.status not in [:committed, :executed] and
+            Ballot.dominates?(ballot, local_inst.ballot)) do
       # Peer calculates its local conflicts
       {local_deps, local_seq} =
         ConflictDetector.find_conflicts(state.conflict_detector, cmd, inst_id)
@@ -260,7 +262,9 @@ defmodule Helix.Consensus.Replica do
   defp handle_consensus_message({:accept, from, inst_id, ballot, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
 
-    if local_inst == nil or Ballot.dominates?(ballot, local_inst.ballot) do
+    if local_inst == nil or
+         (local_inst.status not in [:committed, :executed] and
+            Ballot.dominates?(ballot, local_inst.ballot)) do
       new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
 
       inst =
@@ -318,20 +322,26 @@ defmodule Helix.Consensus.Replica do
   defp handle_consensus_message({:commit, _from, inst_id, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
 
-    new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
+    # Learning a final value is idempotent. A later or inconsistent message
+    # cannot replace an already finalized command or enqueue it again.
+    if local_inst != nil and local_inst.status in [:committed, :executed] do
+      {:noreply, state}
+    else
+      new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
 
-    inst =
-      case local_inst do
-        nil -> Instance.new(inst_id, cmd, state.ballot, elem(inst_id, 0))
-        existing -> %{existing | command: cmd}
-      end
+      inst =
+        case local_inst do
+          nil -> Instance.new(inst_id, cmd, state.ballot, elem(inst_id, 0))
+          existing -> %{existing | command: cmd}
+        end
 
-    committed_inst = Instance.transition_to_committed(inst, seq, deps)
-    new_instances = Map.put(state.instances, inst_id, committed_inst)
+      committed_inst = Instance.transition_to_committed(inst, seq, deps)
+      new_instances = Map.put(state.instances, inst_id, committed_inst)
 
-    notify_execution_queue(state.execution_queue, inst_id, cmd, seq, deps)
+      notify_execution_queue(state.execution_queue, inst_id, cmd, seq, deps)
 
-    {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
+      {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
+    end
   end
 
   defp handle_consensus_message(_msg, state) do
