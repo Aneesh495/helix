@@ -16,12 +16,16 @@ defmodule Helix.Consensus.Quorum do
   @doc """
   Calculates the fast-path quorum size for a cluster of N nodes.
   F = floor((N - 1) / 2)
-  Q_fast = F + floor((F + 1) / 2)
+  Q_fast = max(Q_classic, F + floor((F + 1) / 2))
+
+  The local coordinator counts itself. Never allow a fast decision on fewer
+  than a strict majority, including small and even memberships. This is a
+  threshold bound, not a proof of recovery safety across ballots.
   """
   @spec fast_size(pos_integer()) :: pos_integer()
   def fast_size(n) when is_integer(n) and n > 0 do
     f = div(n - 1, 2)
-    f + div(f + 1, 2)
+    max(classic_size(n), f + div(f + 1, 2))
   end
 
   @doc """

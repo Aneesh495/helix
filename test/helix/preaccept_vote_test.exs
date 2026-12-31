@@ -33,6 +33,20 @@ defmodule Helix.PreacceptVoteTest do
     assert Instance.record_preaccept_reply(inst, conflicting).preaccept_replies == [first]
   end
 
+  test "an even membership waits for a third distinct vote" do
+    observer = self()
+    {:ok, replica} =
+      Replica.start_link(replica_id: "n1", peers: ["n2", "n3", "n4"],
+        transport_fn: fn peer, msg -> send(observer, {:wire, peer, msg}) end)
+    cmd = Types.make_command("even", [{:write, "key", 2}])
+    task = Task.async(fn -> Replica.propose(replica, cmd) end)
+    assert_receive {:wire, _, {:preaccept, "n1", id, _, ^cmd, seq, deps}}
+    Replica.deliver_message(replica, {:preaccept_ok, "n2", id, seq, deps})
+    assert Replica.get_instance(replica, id).status == :preaccepted
+    Replica.deliver_message(replica, {:preaccept_ok, "n3", id, seq, deps})
+    assert {:ok, ^id, :committed} = Task.await(task)
+  end
+
   test "the fast threshold is never below a strict majority" do
     for n <- 1..32 do
       assert Quorum.fast_size(n) >= Quorum.classic_size(n)
