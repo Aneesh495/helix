@@ -168,37 +168,47 @@ defmodule Helix.Consensus.Replica do
   defp handle_consensus_message({:preaccept, from, inst_id, ballot, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
 
-    if local_inst == nil or
-         (local_inst.status not in [:committed, :executed] and
-            Ballot.dominates?(ballot, local_inst.ballot)) do
-      # Peer calculates its local conflicts
-      {local_deps, local_seq} =
-        ConflictDetector.find_conflicts(state.conflict_detector, cmd, inst_id)
+    cond do
+      local_inst != nil and local_inst.ballot == ballot and
+          local_inst.status == :preaccepted and local_inst.leader == from and
+          local_inst.command == cmd and is_nil(local_inst.caller) ->
+        # The first vote for this ballot is stable, even if the conflict index
+        # has changed since the original request.
+        send_to_peer(state, from, {:preaccept_ok, state.replica_id, inst_id, ballot,
+          local_inst.seq, local_inst.deps})
+        {:noreply, state}
 
-      merged_deps = MapSet.union(deps, local_deps)
-      merged_seq = max(seq, local_seq)
+      local_inst == nil or
+          (local_inst.status not in [:committed, :executed] and
+             Ballot.compare(ballot, local_inst.ballot) == :gt) ->
+        # Peer calculates its local conflicts
+        {local_deps, local_seq} =
+          ConflictDetector.find_conflicts(state.conflict_detector, cmd, inst_id)
 
-      new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, merged_seq)
+        merged_deps = MapSet.union(deps, local_deps)
+        merged_seq = max(seq, local_seq)
 
-      inst =
-        case local_inst do
-          nil -> Instance.new(inst_id, cmd, ballot, from)
-          existing -> follow_phase(existing, from, ballot, cmd)
-        end
+        new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, merged_seq)
 
-      inst = %{inst | seq: merged_seq, deps: merged_deps, status: :preaccepted}
-      new_instances = Map.put(state.instances, inst_id, inst)
+        inst =
+          case local_inst do
+            nil -> Instance.new(inst_id, cmd, ballot, from)
+            existing -> follow_phase(existing, from, ballot, cmd)
+          end
 
-      # Send PreAcceptOK back to coordinator
-      reply_msg = {:preaccept_ok, state.replica_id, inst_id, ballot, merged_seq, merged_deps}
-      send_to_peer(state, from, reply_msg)
+        inst = %{inst | seq: merged_seq, deps: merged_deps, status: :preaccepted}
+        new_instances = Map.put(state.instances, inst_id, inst)
 
-      {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
-    else
-      # Ballot rejection
-      reject_msg = {:preaccept_reject, state.replica_id, inst_id, local_inst.ballot}
-      send_to_peer(state, from, reject_msg)
-      {:noreply, state}
+        # Send PreAcceptOK back to coordinator
+        reply_msg = {:preaccept_ok, state.replica_id, inst_id, ballot, merged_seq, merged_deps}
+        send_to_peer(state, from, reply_msg)
+
+        {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
+      true ->
+        # Ballot rejection
+        reject_msg = {:preaccept_reject, state.replica_id, inst_id, local_inst.ballot}
+        send_to_peer(state, from, reject_msg)
+        {:noreply, state}
     end
   end
 
@@ -270,25 +280,36 @@ defmodule Helix.Consensus.Replica do
   defp handle_consensus_message({:accept, from, inst_id, ballot, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
 
-    if local_inst == nil or
-         (local_inst.status not in [:committed, :executed] and
-            Ballot.dominates?(ballot, local_inst.ballot)) do
-      new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
+    cond do
+      local_inst != nil and local_inst.ballot == ballot and
+          local_inst.status == :accepted and local_inst.leader == from and
+          local_inst.command == cmd and local_inst.seq == seq and
+          local_inst.deps == deps and is_nil(local_inst.caller) ->
+        send_to_peer(state, from, {:accept_ok, state.replica_id, inst_id, ballot})
+        {:noreply, state}
 
-      inst =
-        case local_inst do
-          nil -> Instance.new(inst_id, cmd, ballot, from)
-          existing -> follow_phase(existing, from, ballot, cmd)
-        end
+      local_inst == nil or
+          (local_inst.status not in [:committed, :executed] and
+             (Ballot.compare(ballot, local_inst.ballot) == :gt or
+                (local_inst.ballot == ballot and local_inst.status == :preaccepted and
+                   local_inst.leader == from and local_inst.command == cmd and
+                   is_nil(local_inst.caller)))) ->
+        new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
 
-      accepted_inst = Instance.transition_to_accepted(inst, seq, deps)
-      new_instances = Map.put(state.instances, inst_id, accepted_inst)
+        inst =
+          case local_inst do
+            nil -> Instance.new(inst_id, cmd, ballot, from)
+            existing -> follow_phase(existing, from, ballot, cmd)
+          end
 
-      send_to_peer(state, from, {:accept_ok, state.replica_id, inst_id, ballot})
-      {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
-    else
-      send_to_peer(state, from, {:accept_reject, state.replica_id, inst_id, local_inst.ballot})
-      {:noreply, state}
+        accepted_inst = Instance.transition_to_accepted(inst, seq, deps)
+        new_instances = Map.put(state.instances, inst_id, accepted_inst)
+
+        send_to_peer(state, from, {:accept_ok, state.replica_id, inst_id, ballot})
+        {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
+      true ->
+        send_to_peer(state, from, {:accept_reject, state.replica_id, inst_id, local_inst.ballot})
+        {:noreply, state}
     end
   end
 
