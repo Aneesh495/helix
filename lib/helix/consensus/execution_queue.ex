@@ -91,6 +91,19 @@ defmodule Helix.Consensus.ExecutionQueue do
 
   @impl true
   def handle_cast({:enqueue_committed, id, cmd, seq, deps}, state) do
+    if MapSet.member?(state.executed_ids, id) or Map.has_key?(state.committed, id) do
+      {:noreply, state}
+    else
+      {:noreply, accept_committed(state, id, cmd, seq, deps)}
+    end
+  end
+
+  @impl true
+  def handle_info({:enqueue_committed, id, cmd, seq, deps}, state) do
+    handle_cast({:enqueue_committed, id, cmd, seq, deps}, state)
+  end
+
+  defp accept_committed(state, id, cmd, seq, deps) do
     # Filter out already executed dependencies
     pending_deps =
       Enum.reject(deps, fn dep_id ->
@@ -107,51 +120,47 @@ defmodule Helix.Consensus.ExecutionQueue do
       |> ConflictGraph.add_dependencies(id, pending_deps)
 
     updated_state = %{state | graph: g, committed: new_committed}
-    final_state = process_execution_graph(updated_state)
-
-    {:noreply, final_state}
-  end
-
-  @impl true
-  def handle_info({:enqueue_committed, id, cmd, seq, deps}, state) do
-    handle_cast({:enqueue_committed, id, cmd, seq, deps}, state)
+    process_execution_graph(updated_state)
   end
 
   defp process_execution_graph(state) do
-    candidate_order = ConflictGraph.resolve_execution_order(state.graph)
+    batches = ConflictGraph.resolve_execution_batches(state.graph)
 
-    # Walk candidate order and execute instances whose dependencies are either executed
-    # or part of the same mutual SCC batch
-    {executed_now, remaining_graph, remaining_committed, updated_executed_set} =
+    {executed_rev, remaining_graph, remaining_committed, updated_executed_set} =
       Enum.reduce(
-        candidate_order,
+        batches,
         {[], state.graph, state.committed, state.executed_ids},
-        fn inst_id, {exec_acc, g, committed_acc, executed_set} ->
-          case Map.get(committed_acc, inst_id) do
-            {cmd, _seq, deps} ->
-              # Verify all dependencies are satisfied in executed_set or are already in exec_acc
-              all_deps_satisfied =
-                Enum.all?(deps, fn dep_id ->
-                  MapSet.member?(executed_set, dep_id) or Enum.member?(exec_acc, dep_id)
-                end)
+        fn component, {exec_acc, g, committed_acc, executed_set} = acc ->
+          members = MapSet.new(component)
 
-              if all_deps_satisfied do
-                new_exec_acc = exec_acc ++ [inst_id]
-                new_executed_set = MapSet.put(executed_set, inst_id)
-                new_g = ConflictGraph.remove_node(g, inst_id)
-                new_committed = Map.delete(committed_acc, inst_id)
+          # All members must be committed; internal dependencies are satisfied
+          # by the batch, but an unresolved external dependency blocks it all.
+          ready =
+            Enum.all?(component, fn id ->
+              case Map.fetch(committed_acc, id) do
+                {:ok, {_cmd, _seq, deps}} ->
+                  Enum.all?(deps, fn dep_id ->
+                    MapSet.member?(members, dep_id) or MapSet.member?(executed_set, dep_id)
+                  end)
 
-                if state.subscriber do
-                  send(state.subscriber, {:instance_executed, inst_id, cmd})
-                end
+                :error ->
+                  false
+              end
+            end)
 
-                {new_exec_acc, new_g, new_committed, new_executed_set}
-              else
-                {exec_acc, g, committed_acc, executed_set}
+          if ready do
+            Enum.reduce(component, acc, fn id, {rev, graph, committed, executed} ->
+              {cmd, _seq, _deps} = Map.fetch!(committed, id)
+
+              if state.subscriber do
+                send(state.subscriber, {:instance_executed, id, cmd})
               end
 
-            nil ->
-              {exec_acc, g, committed_acc, executed_set}
+              {[id | rev], ConflictGraph.remove_node(graph, id), Map.delete(committed, id),
+               MapSet.put(executed, id)}
+            end)
+          else
+            {exec_acc, g, committed_acc, executed_set}
           end
         end
       )
@@ -161,7 +170,7 @@ defmodule Helix.Consensus.ExecutionQueue do
       | graph: remaining_graph,
         committed: remaining_committed,
         executed_ids: updated_executed_set,
-        execution_order: state.execution_order ++ executed_now
+        execution_order: state.execution_order ++ Enum.reverse(executed_rev)
     }
   end
 end
