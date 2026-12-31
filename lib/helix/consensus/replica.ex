@@ -390,10 +390,21 @@ defmodule Helix.Consensus.Replica do
           existing -> %{existing | command: cmd}
         end
 
-      committed_inst = Instance.transition_to_committed(inst, seq, deps)
+      committed_inst = Instance.transition_to_committed(%{inst | caller: nil}, seq, deps)
       new_instances = Map.put(state.instances, inst_id, committed_inst)
 
       notify_execution_queue(state.execution_queue, inst_id, cmd, seq, deps)
+
+      # A locally submitted command may finish via a learned decision instead
+      # of our vote path. Never acknowledge a different learned command as ours.
+      if local_inst != nil and local_inst.caller != nil do
+        result =
+          if local_inst.command == cmd,
+            do: {:ok, inst_id, :committed},
+            else: {:error, {:outcome_unknown, inst_id}}
+
+        GenServer.reply(local_inst.caller, result)
+      end
 
       {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
     end
