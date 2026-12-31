@@ -97,25 +97,28 @@ defmodule Helix.Core.ConflictGraph do
   end
 
   @doc """
-  Resolves the graph into a deterministic list of execution batches.
-  Uses Tarjan SCC to identify mutual dependency cycles, then sorts within cycles
-  by sequence number ascending, breaking ties by node identifier.
+  Returns dependencies-first strongly connected components, with deterministic
+  sequence and instance identifier order within each component.
+  """
+  @spec resolve_execution_batches(t()) :: [[node_id()]]
+  def resolve_execution_batches(%__MODULE__{} = graph) do
+    adj_map =
+      Map.new(graph.edges, fn {k, set} ->
+        {k, Enum.sort(set)}
+      end)
+
+    adj_map
+    |> TarjanSCC.scc()
+    |> Enum.map(&sort_component(&1, graph.nodes))
+  end
+
+  @doc """
+  Flattens the component ordering for callers that only need a diagnostic list.
+  Execution readiness must be checked at the component boundary.
   """
   @spec resolve_execution_order(t()) :: [node_id()]
   def resolve_execution_order(%__MODULE__{} = graph) do
-    # Convert edge map to list adjacency map for Tarjan
-    adj_map =
-      Map.new(graph.edges, fn {k, set} ->
-        {k, MapSet.to_list(set)}
-      end)
-
-    components = TarjanSCC.scc(adj_map)
-
-    # Within each component, sort deterministically
-    components
-    |> Enum.flat_map(fn component ->
-      sort_component(component, graph.nodes)
-    end)
+    graph |> resolve_execution_batches() |> List.flatten()
   end
 
   defp sort_component([single], _nodes), do: [single]
