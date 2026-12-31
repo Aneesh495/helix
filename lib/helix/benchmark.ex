@@ -1,8 +1,9 @@
 defmodule Helix.Benchmark do
   @moduledoc """
   High-throughput benchmarking suite for Helix subsystems.
-  Measures EPaxos consensus latency, Block-STM parallel speedup multipliers,
-  and Sparse Merkle Tree cryptographic proof verification rates.
+  Measures in-process EPaxos replica commit latency, Block-STM execution,
+  CRDT merge and Sparse Merkle Tree proof verification rates. Consensus
+  timings exclude real network transport, persistence and state execution.
   """
 
   alias Helix.Core.Types
@@ -10,6 +11,7 @@ defmodule Helix.Benchmark do
   alias Helix.Core.MerkleProof
   alias Helix.STM.Engine
   alias Helix.CRDT.PNCounter
+  alias Helix.Consensus.Replica
 
   @doc """
   Runs the full performance benchmark suite.
@@ -17,12 +19,96 @@ defmodule Helix.Benchmark do
   def run do
     IO.puts("\n=== Helix Distributed Kernel Performance Benchmarks ===")
 
+    consensus = bench_consensus(100)
+    IO.puts("[Benchmark] EPaxos (three local replica processes): " <>
+      "#{consensus.committed} commits, p50=#{consensus.p50_us} us, " <>
+      "p95=#{consensus.p95_us} us, p99=#{consensus.p99_us} us")
     bench_smt_throughput()
     bench_block_stm_speedup()
     bench_crdt_throughput()
 
     IO.puts("=== Performance Benchmarks Completed Successfully ===\n")
     :ok
+  end
+
+
+  @doc """
+  Measure actual synchronous proposal-to-commit calls against three independent
+  local replica actors and verify that every actor learns each same decision.
+  Uses unique synthetic keys and a local ETS routing table, not real networking.
+  Startup, command construction, and the all-replica check are outside samples.
+  """
+  def bench_consensus(count) when is_integer(count) and count > 0 and count <= 1000 do
+    peers = ["bench-1", "bench-2", "bench-3"]
+    table = :ets.new(:helix_benchmark_routes, [:set, :public])
+    transport = fn target, msg ->
+      [{^target, pid}] = :ets.lookup(table, target)
+      :ets.update_counter(table, {:metric, elem(msg, 0)}, {2, 1},
+        {{:metric, elem(msg, 0)}, 0})
+      send(pid, {:msg, msg})
+    end
+
+    replicas =
+      Enum.map(peers, fn id ->
+        {:ok, replica} = Replica.start_link(replica_id: id,
+          peers: Enum.reject(peers, &(&1 == id)), transport_fn: transport)
+        :ets.insert(table, {id, replica})
+        replica
+      end)
+
+    try do
+      [coordinator | _] = replicas
+      commands =
+        for i <- 1..count do
+          Types.make_command("bench_tx_#{i}", [{:write, "bench_key_#{i}", i}])
+        end
+
+      samples =
+        Enum.map(commands, fn command ->
+          {elapsed, {:ok, instance_id, :committed}} =
+            :timer.tc(fn -> Replica.propose(coordinator, command, 5000) end)
+          coordinator_value = Replica.get_instance(coordinator, instance_id)
+          wait_for_learning(replicas, instance_id, command, coordinator_value.seq,
+            coordinator_value.deps, System.monotonic_time(:millisecond) + 5000)
+          elapsed
+        end)
+
+      sorted = Enum.sort(samples)
+      percentile = fn rank -> Enum.at(sorted, div(rank * count + 99, 100) - 1) end
+      %{committed: count, replicas: length(replicas), all_learned: true,
+        samples_us: samples, p50_us: percentile.(50), p95_us: percentile.(95),
+        p99_us: percentile.(99), preaccept_messages: metric(table, :preaccept),
+        accept_messages: metric(table, :accept), commit_messages: metric(table, :commit)}
+    after
+      Enum.each(replicas, &GenServer.stop/1)
+      :ets.delete(table)
+    end
+  end
+
+  defp metric(table, name) do
+    case :ets.lookup(table, {:metric, name}) do
+      [{_, value}] -> value
+      [] -> 0
+    end
+  end
+
+  defp wait_for_learning(replicas, id, command, seq, deps, deadline) do
+    learned = Enum.all?(replicas, fn replica ->
+      case Replica.get_instance(replica, id) do
+        %{status: status, command: ^command, seq: ^seq, deps: ^deps}
+            when status in [:committed, :executed] -> true
+        _ -> false
+      end
+    end)
+
+    cond do
+      learned -> :ok
+      System.monotonic_time(:millisecond) >= deadline ->
+        raise "replica did not learn the same final value"
+      true ->
+        Process.sleep(1)
+        wait_for_learning(replicas, id, command, seq, deps, deadline)
+    end
   end
 
   defp bench_smt_throughput do
@@ -58,7 +144,7 @@ defmodule Helix.Benchmark do
   end
 
   defp bench_block_stm_speedup do
-    IO.write("[Benchmark] Benchmarking Block-STM Parallel vs Sequential Execution... ")
+    IO.write("[Benchmark] Benchmarking Block-STM Parallel Execution... ")
 
     count = 200
 
