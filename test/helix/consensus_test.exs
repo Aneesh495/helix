@@ -180,6 +180,37 @@ defmodule Helix.ConsensusTest do
     end
   end
 
+  describe "Finalized instance stability" do
+    test "late phase messages cannot replace a committed instance or replay its execution" do
+      owner = self()
+      transport = fn _peer, msg -> send(owner, {:wire, msg}) end
+      {:ok, replica} =
+        Replica.start_link(replica_id: "n1", peers: [], execution_queue: owner,
+          transport_fn: transport)
+
+      cmd = Types.make_command("original", [{:write, "k", 1}])
+      changed = Types.make_command("late", [{:write, "k", 2}])
+      assert {:ok, id, :committed} = Replica.propose(replica, cmd)
+      assert_receive {:enqueue_committed, ^id, ^cmd, seq, deps}
+      original = Replica.get_instance(replica, id)
+      ballot = Ballot.next_ballot(original.ballot, "n2")
+
+      Replica.deliver_message(replica, {:preaccept, "n2", id, ballot, changed, 90, MapSet.new()})
+      assert Replica.get_instance(replica, id) == original
+      assert_receive {:wire, {:preaccept_reject, "n1", ^id, _}}
+
+      Replica.deliver_message(replica, {:accept, "n2", id, ballot, changed, 91, MapSet.new()})
+      assert Replica.get_instance(replica, id) == original
+      assert_receive {:wire, {:accept_reject, "n1", ^id, _}}
+
+      Replica.deliver_message(replica, {:commit, "n2", id, changed, 92, MapSet.new()})
+      assert Replica.get_instance(replica, id) == original
+      Replica.deliver_message(replica, {:commit, "n2", id, cmd, seq, deps})
+      assert Replica.get_instance(replica, id) == original
+      refute_receive {:enqueue_committed, ^id, _, _, _}, 20
+    end
+  end
+
   describe "Execution Queue" do
     test "delivers committed instances in deterministic dependency order" do
       test_pid = self()
