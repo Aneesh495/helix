@@ -53,4 +53,75 @@ defmodule Helix.PreacceptVoteTest do
       assert Quorum.fast_size(n) <= n
     end
   end
+
+  test "late same-ballot preaccept cannot regress an accepted follower" do
+    observer = self()
+    {:ok, replica} =
+      Replica.start_link(replica_id: "n1", peers: ["n2", "n3"],
+        transport_fn: fn peer, msg -> send(observer, {:wire, peer, msg}) end)
+    id = {"n2", 41}
+    ballot = Ballot.initial("n2")
+    cmd = Types.make_command("original", [{:write, "key", 1}])
+    deps = MapSet.new([{"n3", 2}])
+    Replica.deliver_message(replica, {:accept, "n2", id, ballot, cmd, 8, deps})
+    assert_receive {:wire, "n2", {:accept_ok, "n1", ^id, ^ballot}}
+    original = Replica.get_instance(replica, id)
+    assert original.status == :accepted
+    Replica.deliver_message(replica, {:preaccept, "n2", id, ballot, cmd, 1, MapSet.new()})
+    assert Replica.get_instance(replica, id) == original
+    assert_receive {:wire, "n2", {:preaccept_reject, "n1", ^id, ^ballot}}
+  end
+
+  test "same-ballot accepted values are immutable and exact retries are acknowledged" do
+    observer = self()
+    {:ok, replica} =
+      Replica.start_link(replica_id: "n1", peers: ["n2", "n3"],
+        transport_fn: fn peer, msg -> send(observer, {:wire, peer, msg}) end)
+    id = {"n2", 42}
+    ballot = Ballot.initial("n2")
+    cmd = Types.make_command("original", [{:write, "key", 1}])
+    changed = Types.make_command("other", [{:write, "key", 2}])
+    deps = MapSet.new([{"n3", 2}])
+    accept = {:accept, "n2", id, ballot, cmd, 8, deps}
+    Replica.deliver_message(replica, {:preaccept, "n2", id, ballot, cmd, 1, MapSet.new()})
+    assert_receive {:wire, "n2", {:preaccept_ok, "n1", ^id, ^ballot, _, _}}
+    Replica.deliver_message(replica, accept)
+    assert_receive {:wire, "n2", {:accept_ok, "n1", ^id, ^ballot}}
+    original = Replica.get_instance(replica, id)
+    Replica.deliver_message(replica, accept)
+    assert_receive {:wire, "n2", {:accept_ok, "n1", ^id, ^ballot}}
+    assert Replica.get_instance(replica, id) == original
+    for changed_msg <- [
+      {:accept, "n2", id, ballot, changed, 8, deps},
+      {:accept, "n2", id, ballot, cmd, 9, deps},
+      {:accept, "n2", id, ballot, cmd, 8, MapSet.new()}
+    ] do
+      Replica.deliver_message(replica, changed_msg)
+      assert Replica.get_instance(replica, id) == original
+      assert_receive {:wire, "n2", {:accept_reject, "n1", ^id, ^ballot}}
+    end
+  end
+
+  test "same-ballot preaccept retries retain the first recorded conflict vote" do
+    observer = self()
+    {:ok, replica} =
+      Replica.start_link(replica_id: "n1", peers: ["n2", "n3"],
+        transport_fn: fn peer, msg -> send(observer, {:wire, peer, msg}) end)
+    id = {"n2", 43}
+    ballot = Ballot.initial("n2")
+    cmd = Types.make_command("original", [{:write, "key", 1}])
+    changed = Types.make_command("other", [{:write, "key", 2}])
+    pre = {:preaccept, "n2", id, ballot, cmd, 1, MapSet.new()}
+    Replica.deliver_message(replica, pre)
+    assert_receive {:wire, "n2", {:preaccept_ok, "n1", ^id, ^ballot, seq, deps}}
+    original = Replica.get_instance(replica, id)
+    Replica.deliver_message(replica, {:preaccept, "n3", {"n3", 8}, Ballot.initial("n3"), changed, 50, MapSet.new()})
+    assert_receive {:wire, "n3", {:preaccept_ok, "n1", _, _, _, _}}
+    Replica.deliver_message(replica, pre)
+    assert_receive {:wire, "n2", {:preaccept_ok, "n1", ^id, ^ballot, ^seq, ^deps}}
+    assert Replica.get_instance(replica, id) == original
+    Replica.deliver_message(replica, {:preaccept, "n2", id, ballot, changed, 1, MapSet.new()})
+    assert Replica.get_instance(replica, id) == original
+    assert_receive {:wire, "n2", {:preaccept_reject, "n1", ^id, ^ballot}}
+  end
 end
