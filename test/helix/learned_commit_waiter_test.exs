@@ -52,4 +52,23 @@ defmodule Helix.LearnedCommitWaiterTest do
     assert Replica.get_instance(r, id) == committed
     refute_receive {:enqueue_committed, ^id, _, _, _}, 20
   end
+  test "only configured peers can deliver a learned decision" do
+    r = replica()
+    command = Types.make_command("local", [{:write, "key", 1}])
+    task = Task.async(fn -> Replica.propose(r, command) end)
+    assert_receive {:wire, _, {:preaccept, "n1", id, _ballot, ^command, seq, deps}}
+    before = Replica.get_instance(r, id)
+
+    Replica.deliver_message(r, {:commit, "unconfigured", id, command, seq, deps})
+    assert Replica.get_instance(r, id) == before
+    refute_receive {:enqueue_committed, ^id, _, _, _}, 20
+
+    Replica.deliver_message(r, {:commit, "unconfigured", {"unconfigured", 1}, command, seq, deps})
+    assert Replica.get_instance(r, {"unconfigured", 1}) == nil
+
+    Replica.deliver_message(r, {:commit, "n2", id, command, seq, deps})
+    assert_receive {:enqueue_committed, ^id, ^command, ^seq, ^deps}
+    assert Task.yield(task, 500) == {:ok, {:ok, id, :committed}}
+  end
+
 end
