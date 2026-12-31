@@ -16,6 +16,7 @@ defmodule Helix.Consensus.Replica do
   defstruct [
     :replica_id,
     :peers,
+    :peer_targets,
     :execution_queue,
     instance_counter: 1,
     instances: %{},
@@ -26,7 +27,8 @@ defmodule Helix.Consensus.Replica do
 
   @type t :: %__MODULE__{
           replica_id: Types.replica_id(),
-          peers: [Types.replica_id() | pid()],
+          peers: [Types.replica_id()],
+          peer_targets: %{Types.replica_id() => term()},
           execution_queue: pid() | atom() | nil,
           instance_counter: pos_integer(),
           instances: %{Types.instance_id() => Instance.t()},
@@ -77,9 +79,11 @@ defmodule Helix.Consensus.Replica do
     exec_queue = Keyword.get(opts, :execution_queue, nil)
     transport_fn = Keyword.get(opts, :transport_fn, nil)
 
-    state = %__MODULE__{
+    with {:ok, ids, targets} <- peer_membership(peers, replica_id) do
+      state = %__MODULE__{
       replica_id: replica_id,
-      peers: peers,
+      peers: ids,
+      peer_targets: targets,
       execution_queue: exec_queue,
       instance_counter: 1,
       instances: %{},
@@ -88,7 +92,10 @@ defmodule Helix.Consensus.Replica do
       transport_fn: transport_fn
     }
 
-    {:ok, state}
+      {:ok, state}
+    else
+      :error -> {:stop, :invalid_peer_membership}
+    end
   end
 
   @impl true
@@ -176,14 +183,14 @@ defmodule Helix.Consensus.Replica do
       inst =
         case local_inst do
           nil -> Instance.new(inst_id, cmd, ballot, from)
-          existing -> %{existing | ballot: ballot, command: cmd}
+          existing -> follow_phase(existing, from, ballot, cmd)
         end
 
       inst = %{inst | seq: merged_seq, deps: merged_deps, status: :preaccepted}
       new_instances = Map.put(state.instances, inst_id, inst)
 
       # Send PreAcceptOK back to coordinator
-      reply_msg = {:preaccept_ok, state.replica_id, inst_id, merged_seq, merged_deps}
+      reply_msg = {:preaccept_ok, state.replica_id, inst_id, ballot, merged_seq, merged_deps}
       send_to_peer(state, from, reply_msg)
 
       {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
@@ -195,9 +202,10 @@ defmodule Helix.Consensus.Replica do
     end
   end
 
-  defp handle_consensus_message({:preaccept_ok, from, inst_id, seq, deps}, state) do
-    case Map.get(state.instances, inst_id) do
-      %Instance{status: :preaccepted} = inst ->
+  defp handle_consensus_message({:preaccept_ok, from, inst_id, ballot, seq, deps}, state) do
+    case {Map.get(state.instances, inst_id), from in state.peers} do
+      {%Instance{status: :preaccepted, ballot: ^ballot, leader: leader, caller: caller} = inst, true}
+      when leader == state.replica_id and not is_nil(caller) ->
         reply_record = %{from: from, seq: seq, deps: deps}
         updated_inst = Instance.record_preaccept_reply(inst, reply_record)
 
@@ -241,7 +249,7 @@ defmodule Helix.Consensus.Replica do
             accepted_inst = Instance.record_accept_reply(accepted_inst, state.replica_id)
 
             accept_msg =
-              {:accept, state.replica_id, inst_id, state.ballot, inst.command, final_seq,
+              {:accept, state.replica_id, inst_id, inst.ballot, inst.command, final_seq,
                final_deps}
 
             broadcast_to_peers(state, accept_msg)
@@ -270,13 +278,13 @@ defmodule Helix.Consensus.Replica do
       inst =
         case local_inst do
           nil -> Instance.new(inst_id, cmd, ballot, from)
-          existing -> %{existing | ballot: ballot, command: cmd}
+          existing -> follow_phase(existing, from, ballot, cmd)
         end
 
       accepted_inst = Instance.transition_to_accepted(inst, seq, deps)
       new_instances = Map.put(state.instances, inst_id, accepted_inst)
 
-      send_to_peer(state, from, {:accept_ok, state.replica_id, inst_id})
+      send_to_peer(state, from, {:accept_ok, state.replica_id, inst_id, ballot})
       {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
     else
       send_to_peer(state, from, {:accept_reject, state.replica_id, inst_id, local_inst.ballot})
@@ -284,9 +292,10 @@ defmodule Helix.Consensus.Replica do
     end
   end
 
-  defp handle_consensus_message({:accept_ok, from, inst_id}, state) do
-    case Map.get(state.instances, inst_id) do
-      %Instance{status: :accepted} = inst ->
+  defp handle_consensus_message({:accept_ok, from, inst_id, ballot}, state) do
+    case {Map.get(state.instances, inst_id), from in state.peers} do
+      {%Instance{status: :accepted, ballot: ^ballot, leader: leader, caller: caller} = inst, true}
+      when leader == state.replica_id and not is_nil(caller) ->
         updated_inst = Instance.record_accept_reply(inst, from)
         cluster_size = length(state.peers) + 1
         classic_q_size = Quorum.classic_size(cluster_size)
@@ -315,6 +324,31 @@ defmodule Helix.Consensus.Replica do
         end
 
       _other ->
+        {:noreply, state}
+    end
+  end
+
+  defp handle_consensus_message({kind, from, inst_id, higher}, state)
+       when kind in [:preaccept_reject, :accept_reject] and
+              is_tuple(higher) and tuple_size(higher) == 3 and
+              is_integer(elem(higher, 0)) and is_integer(elem(higher, 1)) do
+    case {Map.get(state.instances, inst_id), from in state.peers} do
+      {%Instance{leader: leader, caller: caller} = inst, true}
+      when leader == state.replica_id and not is_nil(caller) ->
+        phase_matches = (kind == :preaccept_reject and inst.status == :preaccepted) or
+          (kind == :accept_reject and inst.status == :accepted)
+
+        if phase_matches and elem(higher, 2) in [state.replica_id | state.peers] and
+             Ballot.compare(higher, inst.ballot) == :gt do
+          GenServer.reply(caller, {:error, {:outcome_unknown, inst_id}})
+          # A rejection does not prove that no peer committed the value.
+          fenced = %{inst | ballot: higher, caller: nil,
+            preaccept_replies: [], accept_replies: MapSet.new()}
+          {:noreply, %{state | instances: Map.put(state.instances, inst_id, fenced)}}
+        else
+          {:noreply, state}
+        end
+      _ ->
         {:noreply, state}
     end
   end
@@ -350,6 +384,45 @@ defmodule Helix.Consensus.Replica do
 
   # Helper Functions
 
+  # A transport target is not a voting identity. Named IDs keep the legacy
+  # route; PID transport targets require an explicit ID association.
+  defp member_id?(id), do: is_binary(id) or (is_integer(id) and id >= 0)
+
+  defp peer_membership(peers, replica_id) when is_list(peers) do
+    if member_id?(replica_id) do
+      result = Enum.reduce_while(peers, {[], %{}}, fn peer, {ids, targets} ->
+        {id, target} =
+          case peer do
+            {id, pid} when is_pid(pid) -> {id, pid}
+            id -> {id, id}
+          end
+
+        if member_id?(id) and id != replica_id and not Map.has_key?(targets, id) and
+             not Enum.member?(Map.values(targets), target) do
+          {:cont, {[id | ids], Map.put(targets, id, target)}}
+        else
+          {:halt, :error}
+        end
+      end)
+      case result do
+        {ids, targets} -> {:ok, Enum.reverse(ids), targets}
+        :error -> :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp peer_membership(_, _), do: :error
+
+  defp follow_phase(inst, from, ballot, cmd) do
+    if inst.caller do
+      GenServer.reply(inst.caller, {:error, {:outcome_unknown, inst.id}})
+    end
+    %{inst | leader: from, ballot: ballot, command: cmd, caller: nil,
+      preaccept_replies: [], accept_replies: MapSet.new()}
+  end
+
   defp broadcast_to_peers(state, msg) do
     Enum.each(state.peers, fn peer ->
       send_to_peer(state, peer, msg)
@@ -357,6 +430,7 @@ defmodule Helix.Consensus.Replica do
   end
 
   defp send_to_peer(state, peer, msg) do
+    peer = Map.get(state.peer_targets, peer, peer)
     if state.transport_fn do
       state.transport_fn.(peer, msg)
     else

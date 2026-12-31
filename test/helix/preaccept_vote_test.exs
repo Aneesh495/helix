@@ -11,15 +11,15 @@ defmodule Helix.PreacceptVoteTest do
 
     cmd = Types.make_command("original", [{:write, "key", 1}])
     task = Task.async(fn -> Replica.propose(replica, cmd) end)
-    assert_receive {:wire, _, {:preaccept, "n1", id, _, ^cmd, seq, deps}}
-    vote = {:preaccept_ok, "n2", id, seq, deps}
+    assert_receive {:wire, _, {:preaccept, "n1", id, ballot, ^cmd, seq, deps}}
+    vote = {:preaccept_ok, "n2", id, ballot, seq, deps}
     for _ <- 1..8, do: Replica.deliver_message(replica, vote)
     inst = Replica.get_instance(replica, id)
     assert inst.status == :preaccepted
     assert length(inst.preaccept_replies) == 2
     refute_receive {:enqueue_committed, ^id, _, _, _}, 10
 
-    Replica.deliver_message(replica, {:preaccept_ok, "n3", id, seq, deps})
+    Replica.deliver_message(replica, {:preaccept_ok, "n3", id, ballot, seq, deps})
     assert {:ok, ^id, :committed} = Task.await(task)
     assert_receive {:enqueue_committed, ^id, ^cmd, ^seq, ^deps}
   end
@@ -40,10 +40,10 @@ defmodule Helix.PreacceptVoteTest do
         transport_fn: fn peer, msg -> send(observer, {:wire, peer, msg}) end)
     cmd = Types.make_command("even", [{:write, "key", 2}])
     task = Task.async(fn -> Replica.propose(replica, cmd) end)
-    assert_receive {:wire, _, {:preaccept, "n1", id, _, ^cmd, seq, deps}}
-    Replica.deliver_message(replica, {:preaccept_ok, "n2", id, seq, deps})
+    assert_receive {:wire, _, {:preaccept, "n1", id, ballot, ^cmd, seq, deps}}
+    Replica.deliver_message(replica, {:preaccept_ok, "n2", id, ballot, seq, deps})
     assert Replica.get_instance(replica, id).status == :preaccepted
-    Replica.deliver_message(replica, {:preaccept_ok, "n3", id, seq, deps})
+    Replica.deliver_message(replica, {:preaccept_ok, "n3", id, ballot, seq, deps})
     assert {:ok, ^id, :committed} = Task.await(task)
   end
 
