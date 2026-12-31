@@ -60,11 +60,15 @@ defmodule Helix.Consensus.Instance do
   end
 
   @doc """
-  Records a preaccept vote and replies.
+  Records only the first preaccept reply from each sender in an instance round.
   """
   @spec record_preaccept_reply(t(), map()) :: t()
   def record_preaccept_reply(%__MODULE__{} = inst, reply) do
-    %{inst | preaccept_replies: [reply | inst.preaccept_replies]}
+    if Enum.any?(inst.preaccept_replies, &(&1.from == reply.from)) do
+      inst
+    else
+      %{inst | preaccept_replies: [reply | inst.preaccept_replies]}
+    end
   end
 
   @doc """
