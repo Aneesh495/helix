@@ -11,13 +11,13 @@ defmodule Helix.Consensus.Messages do
            ballot :: Ballot.t(), cmd :: Types.command(), seq :: non_neg_integer(),
            deps :: MapSet.t(Types.instance_id())}
           | {:preaccept_ok, from :: Types.replica_id(), inst_id :: Types.instance_id(),
-             seq :: non_neg_integer(), deps :: MapSet.t(Types.instance_id())}
+             ballot :: Ballot.t(), seq :: non_neg_integer(), deps :: MapSet.t(Types.instance_id())}
           | {:preaccept_reject, from :: Types.replica_id(), inst_id :: Types.instance_id(),
              higher_ballot :: Ballot.t()}
           | {:accept, from :: Types.replica_id(), inst_id :: Types.instance_id(),
              ballot :: Ballot.t(), cmd :: Types.command(), seq :: non_neg_integer(),
              deps :: MapSet.t(Types.instance_id())}
-          | {:accept_ok, from :: Types.replica_id(), inst_id :: Types.instance_id()}
+          | {:accept_ok, from :: Types.replica_id(), inst_id :: Types.instance_id(), ballot :: Ballot.t()}
           | {:accept_reject, from :: Types.replica_id(), inst_id :: Types.instance_id(),
              higher_ballot :: Ballot.t()}
           | {:commit, from :: Types.replica_id(), inst_id :: Types.instance_id(),
