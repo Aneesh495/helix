@@ -8,13 +8,15 @@ defmodule Helix.Consensus.ConflictDetector do
 
   defstruct key_writers: %{},
             key_readers: %{},
-            instance_seqs: %{}
+            instance_seqs: %{},
+            footprints: %{}
 
   @type instance_id :: Types.instance_id()
   @type t :: %__MODULE__{
           key_writers: %{Types.key() => [instance_id()]},
           key_readers: %{Types.key() => [instance_id()]},
-          instance_seqs: %{instance_id() => non_neg_integer()}
+          instance_seqs: %{instance_id() => non_neg_integer()},
+          footprints: %{instance_id() => {MapSet.t(Types.key()), MapSet.t(Types.key())}}
         }
 
   @doc """
@@ -25,7 +27,8 @@ defmodule Helix.Consensus.ConflictDetector do
     %__MODULE__{
       key_writers: %{},
       key_readers: %{},
-      instance_seqs: %{}
+      instance_seqs: %{},
+      footprints: %{}
     }
   end
 
@@ -71,46 +74,65 @@ defmodule Helix.Consensus.ConflictDetector do
   end
 
   @doc """
-  Records an instance and updates the key indices.
+  Records or replaces one instance footprint. Repeated phase messages must
+  not accumulate duplicates or retain keys from a superseded command.
   """
   @spec record(t(), instance_id(), Types.command() | nil, non_neg_integer()) :: t()
-  def record(%__MODULE__{} = detector, _id, nil, _seq), do: detector
+  def record(%__MODULE__{} = detector, id, nil, _seq), do: clear(detector, id)
 
   def record(%__MODULE__{} = detector, id, %{read_keys: reads, write_keys: writes}, seq) do
-    new_writers =
-      Enum.reduce(writes, detector.key_writers, fn key, acc ->
-        Map.update(acc, key, [id], &[id | &1])
-      end)
+    read_set = MapSet.new(reads)
+    write_set = MapSet.new(writes)
+    footprint = {read_set, write_set}
 
-    new_readers =
-      Enum.reduce(reads, detector.key_readers, fn key, acc ->
-        Map.update(acc, key, [id], &[id | &1])
-      end)
+    if Map.get(detector.footprints, id) == footprint do
+      %{detector | instance_seqs: Map.put(detector.instance_seqs, id, seq)}
+    else
+      detector = clear(detector, id)
 
-    new_seqs = Map.put(detector.instance_seqs, id, seq)
+      %{
+        detector
+        | key_writers: add_keys(detector.key_writers, write_set, id),
+          key_readers: add_keys(detector.key_readers, read_set, id),
+          instance_seqs: Map.put(detector.instance_seqs, id, seq),
+          footprints: Map.put(detector.footprints, id, footprint)
+      }
+    end
+  end
 
-    %{detector | key_writers: new_writers, key_readers: new_readers, instance_seqs: new_seqs}
+  defp add_keys(index, keys, id) do
+    Enum.reduce(keys, index, fn key, acc ->
+      Map.update(acc, key, [id], &[id | &1])
+    end)
+  end
+
+  defp remove_keys(index, keys, id) do
+    Enum.reduce(keys, index, fn key, acc ->
+      remaining = Enum.reject(Map.get(acc, key, []), &(&1 == id))
+      if remaining == [], do: Map.delete(acc, key), else: Map.put(acc, key, remaining)
+    end)
+  end
+
+  defp clear(detector, id) do
+    case Map.pop(detector.footprints, id) do
+      {nil, _} ->
+        %{detector | instance_seqs: Map.delete(detector.instance_seqs, id)}
+
+      {{reads, writes}, footprints} ->
+        %{
+          detector
+          | key_writers: remove_keys(detector.key_writers, writes, id),
+            key_readers: remove_keys(detector.key_readers, reads, id),
+            instance_seqs: Map.delete(detector.instance_seqs, id),
+            footprints: footprints
+        }
+    end
   end
 
   @doc """
-  Prunes executed instances from the conflict index to keep memory bounded.
+  Removes an instance using the recorded footprint, not a potentially stale
+  command argument. Other replicas' entries and empty-key cleanup are preserved.
   """
   @spec prune(t(), instance_id(), Types.command() | nil) :: t()
-  def prune(%__MODULE__{} = detector, _id, nil), do: detector
-
-  def prune(%__MODULE__{} = detector, id, %{read_keys: reads, write_keys: writes}) do
-    new_writers =
-      Enum.reduce(writes, detector.key_writers, fn key, acc ->
-        Map.update(acc, key, [], &List.delete(&1, id))
-      end)
-
-    new_readers =
-      Enum.reduce(reads, detector.key_readers, fn key, acc ->
-        Map.update(acc, key, [], &List.delete(&1, id))
-      end)
-
-    new_seqs = Map.delete(detector.instance_seqs, id)
-
-    %{detector | key_writers: new_writers, key_readers: new_readers, instance_seqs: new_seqs}
-  end
+  def prune(%__MODULE__{} = detector, id, _command), do: clear(detector, id)
 end
