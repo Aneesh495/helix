@@ -15,7 +15,9 @@ defmodule Helix.Consensus.ExecutionQueue do
     graph: nil,
     committed: %{},
     executed_ids: MapSet.new(),
-    execution_order: []
+    execution_order_rev: [],
+    resolution_passes: 0,
+    resolution_vertices: 0
   ]
 
   @type t :: %__MODULE__{
@@ -26,7 +28,9 @@ defmodule Helix.Consensus.ExecutionQueue do
               {Types.command(), non_neg_integer(), MapSet.t(Types.instance_id())}
           },
           executed_ids: MapSet.t(Types.instance_id()),
-          execution_order: [Types.instance_id()]
+          execution_order_rev: [Types.instance_id()],
+          resolution_passes: non_neg_integer(),
+          resolution_vertices: non_neg_integer()
         }
 
   # Client API
@@ -61,6 +65,9 @@ defmodule Helix.Consensus.ExecutionQueue do
     GenServer.call(queue, :drain)
   end
 
+  @doc "Returns actual whole-graph resolution passes and vertex visits."
+  def get_resolution_stats(queue), do: GenServer.call(queue, :resolution_stats)
+
   # Server Callbacks
 
   @impl true
@@ -72,7 +79,7 @@ defmodule Helix.Consensus.ExecutionQueue do
       graph: ConflictGraph.new(),
       committed: %{},
       executed_ids: MapSet.new(),
-      execution_order: []
+      execution_order_rev: []
     }
 
     {:ok, state}
@@ -80,7 +87,11 @@ defmodule Helix.Consensus.ExecutionQueue do
 
   @impl true
   def handle_call(:get_execution_order, _from, state) do
-    {:reply, state.execution_order, state}
+    {:reply, Enum.reverse(state.execution_order_rev), state}
+  end
+
+  def handle_call(:resolution_stats, _from, state) do
+    {:reply, %{passes: state.resolution_passes, vertices: state.resolution_vertices}, state}
   end
 
   @impl true
@@ -120,10 +131,21 @@ defmodule Helix.Consensus.ExecutionQueue do
       |> ConflictGraph.add_dependencies(id, pending_deps)
 
     updated_state = %{state | graph: g, committed: new_committed}
-    process_execution_graph(updated_state)
+    # Previous arrivals have already reached a readiness fixed point. If
+    # this newly committed member directly needs an uncommitted vertex,
+    # no newly executable component can contain it. Nothing else gains a
+    # committed dependency until it executes. Defer the global scan until
+    # an arrival can actually make progress; explicit drain remains eager.
+    if Enum.any?(pending_deps, fn dep -> dep !== id and not Map.has_key?(new_committed, dep) end) do
+      updated_state
+    else
+      process_execution_graph(updated_state)
+    end
   end
 
   defp process_execution_graph(state) do
+    state = %{state | resolution_passes: state.resolution_passes + 1,
+                       resolution_vertices: state.resolution_vertices + map_size(state.graph.nodes)}
     batches = ConflictGraph.resolve_execution_batches(state.graph)
 
     {executed_rev, remaining_graph, remaining_committed, updated_executed_set} =
@@ -170,7 +192,7 @@ defmodule Helix.Consensus.ExecutionQueue do
       | graph: remaining_graph,
         committed: remaining_committed,
         executed_ids: updated_executed_set,
-        execution_order: state.execution_order ++ Enum.reverse(executed_rev)
+        execution_order_rev: executed_rev ++ state.execution_order_rev
     }
   end
 end
