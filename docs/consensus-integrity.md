@@ -60,3 +60,18 @@ safe EPaxos no-op selection. The old unscoped two-argument API now rejects
 input rather than returning an unsafe candidate. The helper consumes native
 replica replies in tests, but no automatic recovery coordinator or durable
 failover is claimed.
+
+## Bounded prepare queries
+
+`Replica.query_recovery/4` is an explicit prepare-only actor API. It
+records its own fresh promise, sends Prepare to fixed peers, collects
+their matching response tuples, and passes the distinct evidence to the
+selector. A local candidate and one matching peer suffice in a three-node
+membership only when the selector returns a candidate. Undecided evidence
+waits for more responses up to the bounded deadline. Duplicate and stale
+replies cannot complete a query, and a strictly higher promise fences it.
+Timeout removes the outstanding query without reusing its round or undoing
+promises. The API is capped at 128 concurrent instance queries and 30
+seconds per call. It returns a candidate to the caller but sends no Accept
+or Commit, creates no execution, and makes no durability or full recovery
+claim.
