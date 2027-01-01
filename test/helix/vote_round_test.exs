@@ -74,4 +74,80 @@ defmodule Helix.VoteRoundTest do
     assert state.peers == ["n2"]
     assert state.peer_targets["n2"] == self()
   end
+  test "prepare fences stale votes without changing the last accepted ballot" do
+    r = replica(["n2","n3"])
+    id = {"n2", 41}
+    low = Ballot.initial("n2")
+    high = Ballot.next_ballot(low, "n3")
+    cmd = Types.make_command("accepted", [{:write, "x", 1}])
+    deps = MapSet.new([{"n3", 7}])
+    Replica.deliver_message(r, {:accept, "n2", id, low, cmd, 8, deps})
+    assert_receive {:wire, "n2", {:accept_ok, "n1", ^id, ^low}}
+    for _ <- 1..2 do
+      Replica.deliver_message(r, {:prepare, "n3", id, high})
+      assert_receive {:wire, "n3", {:prepare_ok, "n1", ^id, ^high, :accepted, ^low, ^cmd, 8, ^deps}}
+    end
+    assert Replica.get_instance(r, id).ballot == low
+    Replica.deliver_message(r, {:accept, "n2", id, low, cmd, 8, deps})
+    assert_receive {:wire, "n2", {:accept_reject, "n1", ^id, ^high}}
+    Replica.deliver_message(r, {:preaccept, "n2", id, low, cmd, 8, deps})
+    assert_receive {:wire, "n2", {:preaccept_reject, "n1", ^id, ^high}}
+    Replica.deliver_message(r, {:prepare, "n2", id, low})
+    assert_receive {:wire, "n2", {:prepare_reject, "n1", ^id, ^high}}
+    Replica.deliver_message(r, {:accept, "n3", id, high, cmd, 8, deps})
+    assert_receive {:wire, "n3", {:accept_ok, "n1", ^id, ^high}}
+    newer = Ballot.next_ballot(high, "n2")
+    Replica.deliver_message(r, {:prepare, "n2", id, newer})
+    assert_receive {:wire, "n2", {:prepare_ok, "n1", ^id, ^newer, :accepted, ^high, ^cmd, 8, ^deps}}
+  end
+
+  test "empty promises fence an unknown slot and do not invent an accepted value" do
+    r = replica(["n2", "n3"])
+    id = {"n2", 42}
+    low = Ballot.initial("n2")
+    high = Ballot.next_ballot(low, "n3")
+    cmd = Types.make_command("late", [{:write, "x", 1}])
+    deps = MapSet.new()
+    Replica.deliver_message(r, {:prepare, "outsider", id, {0, 9, "outsider"}})
+    Replica.deliver_message(r, {:prepare, "n3", id, high})
+    assert_receive {:wire, "n3", {:prepare_ok, "n1", ^id, ^high, :empty, nil, nil, 0, ^deps}}
+    assert Replica.get_instance(r, id) == nil
+    Replica.deliver_message(r, {:accept, "n2", id, low, cmd, 8, deps})
+    assert_receive {:wire, "n2", {:accept_reject, "n1", ^id, ^high}}
+    assert Replica.get_instance(r, id) == nil
+    Replica.deliver_message(r, {:accept, "n3", id, high, cmd, 8, deps})
+    assert_receive {:wire, "n3", {:accept_ok, "n1", ^id, ^high}}
+    assert Replica.get_instance(r, id).status == :accepted
+  end
+
+  test "a higher rejection preserves the accepted vote for a subsequent prepare" do
+    r = replica(["n2","n3"])
+    cmd = Types.make_command("local-accepted", [{:write, "a", 1}])
+    task = Task.async(fn -> Replica.propose(r, cmd) end)
+    assert_receive {:wire, _, {:preaccept, "n1", id, low, ^cmd, seq, deps}}
+    Replica.deliver_message(r, {:preaccept_ok, "n2", id, low, seq+1, deps})
+    assert_receive {:wire, _, {:accept, "n1", ^id, ^low, ^cmd, accepted_seq, ^deps}}
+    high = Ballot.next_ballot(low, "n3")
+    Replica.deliver_message(r, {:accept_reject, "n3", id, high})
+    assert {:error, {:outcome_unknown, ^id}} = Task.await(task)
+    assert Replica.get_instance(r, id).ballot == low
+    Replica.deliver_message(r, {:prepare, "n3", id, high})
+    assert_receive {:wire, "n3", {:prepare_ok, "n1", ^id, ^high, :accepted, ^low, ^cmd, ^accepted_seq, ^deps}}
+    Replica.deliver_message(r, {:accept_ok, "n2", id, low})
+    refute_receive {:enqueue_committed, ^id, _, _, _}, 20
+  end
+
+  test "an empty reservation prevents local proposals from reusing that instance" do
+    r = replica(["n2", "n3"])
+    reserved = {"n1", 1}
+    high = {0, 1, "n2"}
+    Replica.deliver_message(r, {:prepare, "n2", reserved, high})
+    assert_receive {:wire, "n2", {:prepare_ok, "n1", ^reserved, ^high, :empty, nil, nil, 0, _}}
+    cmd = Types.make_command("next", [{:write, "a", 1}])
+    task = Task.async(fn -> Replica.propose(r, cmd) end)
+    assert_receive {:wire, _, {:preaccept, "n1", {"n1", 2} = id, ballot, ^cmd, seq, deps}}
+    Replica.deliver_message(r, {:preaccept_ok, "n2", id, ballot, seq, deps})
+    assert {:ok, ^id, :committed} = Task.await(task)
+  end
+
 end
