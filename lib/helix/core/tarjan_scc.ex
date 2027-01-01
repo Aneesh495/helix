@@ -1,8 +1,9 @@
 defmodule Helix.Core.TarjanSCC do
   @moduledoc """
-  Tarjan's Strongly Connected Components (SCC) algorithm for EPaxos dependency graphs.
-  Finds maximal strongly connected components in linear time O(V + E) and yields
-  a deterministic condensation DAG for linearizable transaction execution ordering.
+  Tarjan's strongly connected components for EPaxos dependency graphs.
+  The graph traversal visits each vertex and edge once. Canonical root and
+  successor ordering adds sorting work, and BEAM maps supply the visited
+  and lowlink indexes. Dependencies appear before their consumers.
   """
 
   @type node_id :: term()
@@ -20,80 +21,97 @@ defmodule Helix.Core.TarjanSCC do
   end
 
   @doc """
-  Computes strongly connected components of a directed graph.
-  Returns a list of components, where each component is a list of node IDs.
-  Components are ordered in reverse topological order (dependencies execute first).
+  Computes maximal strongly connected components in canonical
+  dependency-first order. Successor-only vertices are visited directly;
+  a list-valued identifier is one vertex, not an adjacency sublist.
   """
   @spec scc(adjacency_map()) :: [component()]
   def scc(adj_map) when is_map(adj_map) do
-    all_nodes =
-      Map.keys(adj_map)
-      |> Enum.concat(List.flatten(Map.values(adj_map)))
-      |> Enum.uniq()
-
     state =
-      Enum.reduce(all_nodes, %State{}, fn node, s ->
+      adj_map
+      |> Map.keys()
+      |> canonical_sort()
+      |> Enum.reduce(%State{}, fn node, s ->
         if Map.has_key?(s.indices, node) do
           s
         else
-          strongconnect(node, adj_map, s)
+          enter(node, adj_map, s, [])
         end
       end)
 
     Enum.reverse(state.sccs)
   end
 
-  defp strongconnect(v, adj_map, %State{} = state) do
-    # Set index and lowlink of v to current index
+  # BEAM term ordering treats numerically equivalent integers and floats
+  # as equal for comparison although map keys distinguish them. Break
+  # these rare ties by deterministic term encoding, not insertion order.
+  @doc false
+  def canonical_sort(nodes) do
+    Enum.sort(nodes, fn a, b ->
+      cond do
+        a === b -> true
+        a < b -> true
+        a > b -> false
+        true -> :erlang.term_to_binary(a, [:deterministic]) <=
+                  :erlang.term_to_binary(b, [:deterministic])
+      end
+    end)
+  end
+
+  defp enter(v, adj, %State{} = state, frames) do
     idx = state.index
-    indices = Map.put(state.indices, v, idx)
-    lowlinks = Map.put(state.lowlinks, v, idx)
-    stack = [v | state.stack]
-    on_stack = MapSet.put(state.on_stack, v)
 
     state = %State{
       state
       | index: idx + 1,
-        indices: indices,
-        lowlinks: lowlinks,
-        stack: stack,
-        on_stack: on_stack
+        indices: Map.put(state.indices, v, idx),
+        lowlinks: Map.put(state.lowlinks, v, idx),
+        stack: [v | state.stack],
+        on_stack: MapSet.put(state.on_stack, v)
     }
 
-    # Consider successors of v
-    neighbors = Map.get(adj_map, v, [])
+    walk([{v, canonical_sort(Map.get(adj, v, []))} | frames], adj, state)
+  end
 
+  # Each explicit DFS frame holds its vertex and unvisited successor tail.
+  # The component stack remains distinct: a finished frame can stay on
+  # that stack until the root of its maximal component finishes.
+  defp walk([], _adj, state), do: state
+
+  defp walk([{v, [w | rest]} | parents], adj, state) do
+    frames = [{v, rest} | parents]
+
+    cond do
+      not Map.has_key?(state.indices, w) ->
+        enter(w, adj, state, frames)
+
+      MapSet.member?(state.on_stack, w) ->
+        low = min(Map.fetch!(state.lowlinks, v), Map.fetch!(state.indices, w))
+        walk(frames, adj, %{state | lowlinks: Map.put(state.lowlinks, v, low)})
+
+      true ->
+        walk(frames, adj, state)
+    end
+  end
+
+  defp walk([{v, []} | parents], adj, state) do
     state =
-      Enum.reduce(neighbors, state, fn w, s ->
-        cond do
-          not Map.has_key?(s.indices, w) ->
-            # Successor w has not yet been visited; recurse on it
-            s = strongconnect(w, adj_map, s)
-            low_v = min(Map.fetch!(s.lowlinks, v), Map.fetch!(s.lowlinks, w))
-            %{s | lowlinks: Map.put(s.lowlinks, v, low_v)}
-
-          MapSet.member?(s.on_stack, w) ->
-            # Successor w is in stack and hence in the current SCC
-            low_v = min(Map.fetch!(s.lowlinks, v), Map.fetch!(s.indices, w))
-            %{s | lowlinks: Map.put(s.lowlinks, v, low_v)}
-
-          true ->
-            s
-        end
-      end)
-
-    # If v is a root node, pop the stack and generate an SCC
-    if Map.fetch!(state.lowlinks, v) == Map.fetch!(state.indices, v) do
-      {scc_members, new_stack, new_on_stack} = pop_until(v, state.stack, state.on_stack, [])
-
-      %{
+      if Map.fetch!(state.lowlinks, v) == Map.fetch!(state.indices, v) do
+        {members, stack, on_stack} = pop_until(v, state.stack, state.on_stack, [])
+        %{state | stack: stack, on_stack: on_stack, sccs: [members | state.sccs]}
+      else
         state
-        | stack: new_stack,
-          on_stack: new_on_stack,
-          sccs: [scc_members | state.sccs]
-      }
-    else
-      state
+      end
+
+    case parents do
+      [{parent, _} | _] ->
+        # Return from a DFS tree edge, not an arbitrary edge to an
+        # already indexed vertex. Only the tree return propagates lowlink.
+        low = min(Map.fetch!(state.lowlinks, parent), Map.fetch!(state.lowlinks, v))
+        walk(parents, adj, %{state | lowlinks: Map.put(state.lowlinks, parent, low)})
+
+      [] ->
+        state
     end
   end
 
@@ -101,7 +119,7 @@ defmodule Helix.Core.TarjanSCC do
     new_on_stack = MapSet.delete(on_stack, top)
     new_acc = [top | acc]
 
-    if top == target do
+    if top === target do
       {new_acc, rest, new_on_stack}
     else
       pop_until(target, rest, new_on_stack, new_acc)
