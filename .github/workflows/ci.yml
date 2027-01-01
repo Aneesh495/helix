@@ -51,6 +51,22 @@ jobs:
           name: native-delta-crdt-source
           path: ${{ runner.temp }}/helix-delta.tar
           if-no-files-found: error
+      - name: Preserve complete native source kit
+        run: |
+          python3 scripts/package_source.py check-tracked
+          python3 scripts/package_source.py pack "$RUNNER_TEMP/helix-native-source.tar"
+          python3 scripts/package_source.py verify "$RUNNER_TEMP/helix-native-source.tar" --tree .
+          cd "$RUNNER_TEMP"
+          sha256sum helix-native-source.tar > helix-native-source.tar.sha256
+          printf '%s\n' "$GITHUB_SHA" > helix-native-source.commit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: helix-native-source
+          path: |
+            ${{ runner.temp }}/helix-native-source.tar
+            ${{ runner.temp }}/helix-native-source.tar.sha256
+            ${{ runner.temp }}/helix-native-source.commit
+          if-no-files-found: error
   typescript-client:
     runs-on: ubuntu-22.04
     defaults:
