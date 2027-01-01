@@ -42,7 +42,7 @@ defmodule Helix.Core.ConflictGraph do
   """
   @spec add_edge(t(), node_id(), node_id()) :: t()
   def add_edge(%__MODULE__{} = graph, from_id, to_id) do
-    if from_id == to_id do
+    if from_id === to_id do
       graph
     else
       graph =
@@ -104,7 +104,7 @@ defmodule Helix.Core.ConflictGraph do
   def resolve_execution_batches(%__MODULE__{} = graph) do
     adj_map =
       Map.new(graph.edges, fn {k, set} ->
-        {k, Enum.sort(set)}
+        {k, Enum.to_list(set)}
       end)
 
     adj_map
@@ -118,7 +118,7 @@ defmodule Helix.Core.ConflictGraph do
   """
   @spec resolve_execution_order(t()) :: [node_id()]
   def resolve_execution_order(%__MODULE__{} = graph) do
-    graph |> resolve_execution_batches() |> List.flatten()
+    graph |> resolve_execution_batches() |> Enum.flat_map(& &1)
   end
 
   defp sort_component([single], _nodes), do: [single]
@@ -127,7 +127,7 @@ defmodule Helix.Core.ConflictGraph do
     Enum.sort_by(members, fn member ->
       meta = Map.get(nodes, member, %{})
       seq = Map.get(meta, :seq, 0)
-      {seq, member}
+      {seq, member, :erlang.term_to_binary(member, [:deterministic])}
     end)
   end
 
