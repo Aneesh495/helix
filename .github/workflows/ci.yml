@@ -46,7 +46,7 @@ jobs:
           cd "$RUNNER_TEMP"
           elixir "$RUNNER_TEMP/helix-delta-detached/scripts/verify_delta_source.exs"
       - name: Preserve isolated delta source
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: native-delta-crdt-source
           path: ${{ runner.temp }}/helix-delta.tar
@@ -59,7 +59,7 @@ jobs:
           cd "$RUNNER_TEMP"
           sha256sum helix-native-source.tar > helix-native-source.tar.sha256
           printf '%s\n' "$GITHUB_SHA" > helix-native-source.commit
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: helix-native-source
           path: |
