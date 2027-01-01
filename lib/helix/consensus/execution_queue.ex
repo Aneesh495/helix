@@ -15,7 +15,9 @@ defmodule Helix.Consensus.ExecutionQueue do
     graph: nil,
     committed: %{},
     executed_ids: MapSet.new(),
-    execution_order: []
+    execution_order: [],
+    resolution_passes: 0,
+    resolution_vertices: 0
   ]
 
   @type t :: %__MODULE__{
@@ -26,7 +28,9 @@ defmodule Helix.Consensus.ExecutionQueue do
               {Types.command(), non_neg_integer(), MapSet.t(Types.instance_id())}
           },
           executed_ids: MapSet.t(Types.instance_id()),
-          execution_order: [Types.instance_id()]
+          execution_order: [Types.instance_id()],
+          resolution_passes: non_neg_integer(),
+          resolution_vertices: non_neg_integer()
         }
 
   # Client API
@@ -61,6 +65,9 @@ defmodule Helix.Consensus.ExecutionQueue do
     GenServer.call(queue, :drain)
   end
 
+  @doc "Returns actual whole-graph resolution passes and vertex visits."
+  def get_resolution_stats(queue), do: GenServer.call(queue, :resolution_stats)
+
   # Server Callbacks
 
   @impl true
@@ -81,6 +88,10 @@ defmodule Helix.Consensus.ExecutionQueue do
   @impl true
   def handle_call(:get_execution_order, _from, state) do
     {:reply, state.execution_order, state}
+  end
+
+  def handle_call(:resolution_stats, _from, state) do
+    {:reply, %{passes: state.resolution_passes, vertices: state.resolution_vertices}, state}
   end
 
   @impl true
@@ -124,6 +135,8 @@ defmodule Helix.Consensus.ExecutionQueue do
   end
 
   defp process_execution_graph(state) do
+    state = %{state | resolution_passes: state.resolution_passes + 1,
+                       resolution_vertices: state.resolution_vertices + map_size(state.graph.nodes)}
     batches = ConflictGraph.resolve_execution_batches(state.graph)
 
     {executed_rev, remaining_graph, remaining_committed, updated_executed_set} =
