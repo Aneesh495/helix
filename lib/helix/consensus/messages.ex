@@ -26,8 +26,8 @@ defmodule Helix.Consensus.Messages do
           | {:prepare, from :: Types.replica_id(), inst_id :: Types.instance_id(),
              ballot :: Ballot.t()}
           | {:prepare_ok, from :: Types.replica_id(), inst_id :: Types.instance_id(),
-             ballot :: Ballot.t(), status :: Types.instance_status(),
-             cmd :: Types.command() | nil, seq :: non_neg_integer(),
+             ballot :: Ballot.t(), status :: Types.instance_status() | :empty,
+             last_voted_ballot :: Ballot.t() | nil, cmd :: Types.command() | nil, seq :: non_neg_integer(),
              deps :: MapSet.t(Types.instance_id())}
           | {:prepare_reject, from :: Types.replica_id(), inst_id :: Types.instance_id(),
              higher_ballot :: Ballot.t()}
