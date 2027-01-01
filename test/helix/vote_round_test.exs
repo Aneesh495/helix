@@ -279,4 +279,31 @@ defmodule Helix.VoteRoundTest do
     refute_receive {:enqueue_committed,^id,_,_,_},20
   end
 
+  test "configured rejection and conflicting duplicate replies fence a query" do
+    r = replica(["n2","n3","n4","n5"])
+    id = {"n2",49}
+    round = {0,1,"n1"}
+    assert {:error,:invalid_recovery_request} = Replica.query_recovery(r,id,{0,1,"n2"},100)
+    task = Task.async(fn -> Replica.query_recovery(r,id,round,1000) end)
+    for peer <- ["n2","n3","n4","n5"] do
+      assert_receive {:wire,^peer,{:prepare,"n1",^id,^round}}
+    end
+    assert {:error,:query_in_progress} = Replica.query_recovery(r,id,{0,2,"n1"},100)
+    cmd = Types.make_command("candidate", [{:write,"a",1}])
+    d = MapSet.new()
+    reply = {:prepare_ok,"n2",id,round,:accepted,{0,0,"n2"},cmd,3,d}
+    Replica.deliver_message(r,reply)
+    Replica.deliver_message(r,put_elem(reply,7,4))
+    assert {:error,:conflicting_sender} = Task.await(task)
+    next = {0,2,"n1"}
+    task = Task.async(fn -> Replica.query_recovery(r,id,next,1000) end)
+    assert_receive {:wire,"n2",{:prepare,"n1",^id,^next}}
+    higher = {0,3,"n3"}
+    Replica.deliver_message(r,{:prepare_reject,"outside",id,higher})
+    assert Task.yield(task,20) == nil
+    Replica.deliver_message(r,{:prepare_reject,"n2",id,higher})
+    assert {:error,{:fenced,^higher}} = Task.await(task)
+    assert {:error,{:stale_ballot,^higher}} = Replica.query_recovery(r,id,next,100)
+  end
+
 end

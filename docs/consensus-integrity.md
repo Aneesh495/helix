@@ -50,9 +50,10 @@ ballot determines the candidate, not arrival order or the promise ballot.
 Multiple reports at that maximum must agree on the entire triple. Learned
 committed/executed reports likewise must agree. For example, an accepted
 vote (0, 8, n2) wins over (0, 1, n1) independent of reply order. The
-selection is O(N + D), with D the number of dependency IDs checked;
-the report map requires O(N) entries. Exact duplicate comparison and
-triple equality also inspect their payloads.
+selection itself scans at most N reports. Validation uses the configured
+membership list, so for R received reports and D dependency IDs it costs
+O(N(R + D)) membership comparisons, plus payload comparisons for repeated
+or tied reports. The report map retains at most N entries.
 
 A higher preaccept, an empty quorum, and preaccepted-only evidence return
 an explicit unresolved outcome; a classic quorum alone is not a proof of
