@@ -12,6 +12,7 @@ defmodule Helix.Consensus.Replica do
   alias Helix.Consensus.Instance
   alias Helix.Consensus.Quorum
   alias Helix.Consensus.ConflictDetector
+  alias Helix.Consensus.Recovery
 
   defstruct [
     :replica_id,
@@ -21,6 +22,7 @@ defmodule Helix.Consensus.Replica do
     instance_counter: 1,
     instances: %{},
     promises: %{},
+    recovery_queries: %{},
     conflict_detector: nil,
     ballot: nil,
     transport_fn: nil,
@@ -37,6 +39,7 @@ defmodule Helix.Consensus.Replica do
           instance_counter: pos_integer(),
           instances: %{Types.instance_id() => Instance.t()},
           promises: %{Types.instance_id() => Ballot.t()},
+          recovery_queries: map(),
           conflict_detector: ConflictDetector.t(),
           ballot: Ballot.t(),
           transport_fn: (term(), term() -> any()) | nil,
@@ -63,6 +66,17 @@ defmodule Helix.Consensus.Replica do
   def propose(server, command, timeout \\ 5000) do
     GenServer.call(server, {:propose, command}, timeout)
   end
+
+  @doc """
+  Queries a fresh prepare quorum and returns only a candidate recovery triple.
+  No Accept, Commit, or execution is initiated by this API.
+  """
+  def query_recovery(server, instance, ballot, timeout \\ 1000)
+  def query_recovery(server, instance, ballot, timeout)
+      when is_integer(timeout) and timeout > 0 and timeout <= 30_000 do
+    GenServer.call(server, {:query_recovery, instance, ballot, timeout}, timeout + 1000)
+  end
+  def query_recovery(_, _, _, _), do: {:error, :invalid_recovery_request}
 
   @doc """
   Fetches an instance state by instance_id.
@@ -161,6 +175,30 @@ defmodule Helix.Consensus.Replica do
     end
   end
 
+  def handle_call({:query_recovery, id, ballot, timeout}, from, state) do
+    promised = promised_ballot(state, id, Map.get(state.instances, id))
+    cond do
+      not valid_ballot?(state, ballot) or elem(ballot, 2) !== state.replica_id or
+          not valid_instance?(state, id) or not is_integer(timeout) or timeout <= 0 or timeout > 30_000 ->
+        {:reply, {:error, :invalid_recovery_request}, state}
+      Map.has_key?(state.recovery_queries, id) ->
+        {:reply, {:error, :query_in_progress}, state}
+      map_size(state.recovery_queries) >= 128 ->
+        {:reply, {:error, :too_many_queries}, state}
+      promised != nil and Ballot.compare(ballot, promised) != :gt ->
+        {:reply, {:error, {:stale_ballot, promised}}, state}
+      true ->
+        {reply, state} = record_prepare(state, id, ballot)
+        token = make_ref()
+        timer = Process.send_after(self(), {:recovery_timeout, id, token}, timeout)
+        query = %{ballot: ballot, from: from, token: token, timer: timer,
+          replies: %{state.replica_id => reply}}
+        state = %{state | recovery_queries: Map.put(state.recovery_queries, id, query)}
+        broadcast_to_peers(state, {:prepare, state.replica_id, id, ballot})
+        {:noreply, evaluate_query(state, id, query)}
+    end
+  end
+
   @impl true
   def handle_call({:get_instance, instance_id}, _from, state) do
     {:reply, Map.get(state.instances, instance_id), state}
@@ -181,6 +219,14 @@ defmodule Helix.Consensus.Replica do
     handle_consensus_message(msg, state)
   end
 
+  def handle_info({:recovery_timeout, id, token}, state) do
+    case Map.get(state.recovery_queries, id) do
+      %{token: ^token} = query ->
+        {:noreply, finish_query(state, id, query, {:error, {:prepare_timeout, map_size(query.replies)}})}
+      _ -> {:noreply, state}
+    end
+  end
+
   # Consensus Protocol Message Dispatcher
 
   defp handle_consensus_message({:prepare, from, inst_id, ballot}, state) do
@@ -196,28 +242,41 @@ defmodule Helix.Consensus.Replica do
         {:noreply, state}
 
       true ->
-        # Promise only: never turn a prepare into a vote or a learned decision.
-        {status, voted, cmd, seq, deps} =
-          case inst do
-            nil -> {:empty, nil, nil, 0, MapSet.new()}
-            %Instance{status: status} when status in [:committed, :executed] ->
-              # The legacy commit message carries no decision ballot.
-              {status, nil, inst.command, inst.seq, inst.deps}
-            _ -> {inst.status, inst.ballot, inst.command, inst.seq, inst.deps}
-          end
+        {reply, state} = record_prepare(state, inst_id, ballot)
+        send_to_peer(state, from, reply)
+        {:noreply, fence_query_if_obsolete(state, inst_id)}
+    end
+  end
 
-        instances =
-          if inst != nil and inst.caller != nil and Ballot.compare(ballot, inst.ballot) == :gt do
-            GenServer.reply(inst.caller, {:error, {:outcome_unknown, inst_id}})
-            fenced = %{inst | caller: nil, preaccept_replies: [], accept_replies: MapSet.new()}
-            Map.put(state.instances, inst_id, fenced)
-          else
-            state.instances
+  defp handle_consensus_message({:prepare_ok, from, id, ballot, _, _, _, _, _} = reply, state) do
+    case Map.get(state.recovery_queries, id) do
+      %{ballot: ^ballot} = query when from != state.replica_id ->
+        if from in state.peers do
+          case Map.fetch(query.replies, from) do
+            {:ok, ^reply} -> {:noreply, state}
+            {:ok, _} -> {:noreply, finish_query(state, id, query, {:error, :conflicting_sender})}
+            :error ->
+              updated = %{query | replies: Map.put(query.replies, from, reply)}
+              state = %{state | recovery_queries: Map.put(state.recovery_queries, id, updated)}
+              {:noreply, evaluate_query(state, id, updated)}
           end
+        else
+          {:noreply, state}
+        end
+      _ -> {:noreply, state}
+    end
+  end
 
-        send_to_peer(state, from, {:prepare_ok, state.replica_id, inst_id, ballot,
-          status, voted, cmd, seq, deps})
-        {:noreply, %{state | instances: instances, promises: Map.put(state.promises, inst_id, ballot)}}
+  defp handle_consensus_message({:prepare_reject, from, id, higher}, state) do
+    case Map.get(state.recovery_queries, id) do
+      nil -> {:noreply, state}
+      query ->
+        if from in state.peers and valid_ballot?(state, higher) and Ballot.compare(higher, query.ballot) == :gt do
+          state = %{state | promises: Map.put(state.promises, id, higher)}
+          {:noreply, finish_query(state, id, query, {:error, {:fenced, higher}})}
+        else
+          {:noreply, state}
+        end
     end
   end
 
@@ -502,6 +561,70 @@ defmodule Helix.Consensus.Replica do
   end
 
   # Helper Functions
+
+  # Promise only: never turn a prepare into a vote or a learned decision.
+  defp record_prepare(state, inst_id, ballot) do
+    inst = Map.get(state.instances, inst_id)
+    {status, voted, cmd, seq, deps} =
+      case inst do
+        nil -> {:empty, nil, nil, 0, MapSet.new()}
+        %Instance{status: status} when status in [:committed, :executed] ->
+          # The legacy commit message carries no decision ballot.
+          {status, nil, inst.command, inst.seq, inst.deps}
+        _ -> {inst.status, inst.ballot, inst.command, inst.seq, inst.deps}
+      end
+
+    instances =
+      if inst != nil and inst.caller != nil and Ballot.compare(ballot, inst.ballot) == :gt do
+        GenServer.reply(inst.caller, {:error, {:outcome_unknown, inst_id}})
+        fenced = %{inst | caller: nil, preaccept_replies: [], accept_replies: MapSet.new()}
+        Map.put(state.instances, inst_id, fenced)
+      else
+        state.instances
+      end
+
+    reply = {:prepare_ok, state.replica_id, inst_id, ballot, status, voted, cmd, seq, deps}
+    {reply, %{state | instances: instances, promises: Map.put(state.promises, inst_id, ballot)}}
+  end
+
+
+  defp finish_query(state, id, query, result) do
+    Process.cancel_timer(query.timer)
+    GenServer.reply(query.from, result)
+    %{state | recovery_queries: Map.delete(state.recovery_queries, id)}
+  end
+
+  defp fence_query_if_obsolete(state, id) do
+    case Map.get(state.recovery_queries, id) do
+      nil -> state
+      query ->
+        current = promised_ballot(state, id, Map.get(state.instances, id))
+        if current != nil and Ballot.compare(current, query.ballot) == :gt,
+          do: finish_query(state, id, query, {:error, {:fenced, current}}), else: state
+    end
+  end
+
+  defp evaluate_query(state, id, query) do
+    state = fence_query_if_obsolete(state, id)
+    if Map.has_key?(state.recovery_queries, id), do: evaluate_current_query(state, id, query), else: state
+  end
+
+  defp evaluate_current_query(state, id, query) do
+    members = [state.replica_id | state.peers]
+    result = Recovery.decide_recovery_state(Map.values(query.replies), members, id, query.ballot)
+    case result do
+      {:error, :insufficient_quorum} -> state
+      {:error, :requires_preaccept_recovery} when map_size(query.replies) < length(members) -> state
+      {action, _, _, _} when action in [:accept, :commit] ->
+        finish_query(state, id, query, {:ok, result})
+      error -> finish_query(state, id, query, error)
+    end
+  end
+
+  defp valid_ballot?(state, {epoch, counter, owner})
+       when is_integer(epoch) and epoch >= 0 and is_integer(counter) and counter >= 0,
+    do: owner in [state.replica_id | state.peers]
+  defp valid_ballot?(_, _), do: false
 
   defp promised_ballot(state, id, inst) do
     saved = Map.get(state.promises, id)

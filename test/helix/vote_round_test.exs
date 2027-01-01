@@ -193,4 +193,117 @@ defmodule Helix.VoteRoundTest do
     refute_receive {:enqueue_committed, _, _, _, _}, 20
   end
 
+  test "prepare query consumes a real peer actor reply without executing the candidate" do
+    r = replica(["n2","n3"])
+    observer = self()
+    {:ok, other} = Replica.start_link(replica_id: "n2", peers: ["n1", "n3"],
+      transport_fn: fn peer, msg -> send(observer, {:wire,peer,msg}) end)
+    id = {"n2", 45}
+    low = Types.make_command("old", [{:write, "a", 1}])
+    high = Types.make_command("high", [{:write, "a", 2}])
+    deps = MapSet.new()
+    Replica.deliver_message(r, {:accept, "n2", id, {0,1,"n2"}, low, 3, deps})
+    Replica.deliver_message(other, {:accept, "n3", id, {0,8,"n3"}, high, 7, deps})
+    assert_receive {:wire, "n2", {:accept_ok,"n1",^id,{0,1,"n2"}}}
+    assert_receive {:wire, "n3", {:accept_ok,"n2",^id,{0,8,"n3"}}}
+    round = {0,9,"n1"}
+    task = Task.async(fn -> Replica.query_recovery(r,id,round,1000) end)
+    assert_receive {:wire,"n2",{:prepare,"n1",^id,^round}=prepare}
+    assert_receive {:wire,"n3",{:prepare,"n1",^id,^round}}
+    Replica.deliver_message(other, prepare)
+    assert_receive {:wire,"n1",{:prepare_ok,"n2",^id,^round,:accepted,{0,8,"n3"},^high,7,^deps}=reply}
+    Replica.deliver_message(r, reply)
+    assert {:ok, {:accept,^high,7,^deps}} = Task.await(task)
+    assert Replica.get_instance(r,id).command == low
+    assert Replica.get_instance(r,id).status == :accepted
+    refute_receive {:enqueue_committed, ^id, _, _, _}, 20
+    refute_receive {:wire,_,{:accept,"n1",^id,_,_,_,_}}, 20
+  end
+
+  test "query counts distinct peers in the exact active round" do
+    r = replica(["n2","n3","n4","n5"])
+    id = {"n2",46}
+    round = {0,9,"n1"}
+    cmd = Types.make_command("candidate", [{:write,"a",1}])
+    d = MapSet.new()
+    task = Task.async(fn -> Replica.query_recovery(r,id,round,1000) end)
+    for peer <- ["n2","n3","n4","n5"] do
+      assert_receive {:wire,^peer,{:prepare,"n1",^id,^round}}
+    end
+    vote = {:prepare_ok,"n2",id,round,:accepted,{0,1,"n2"},cmd,3,d}
+    Replica.deliver_message(r, put_elem(vote,1,"outside"))
+    Replica.deliver_message(r, put_elem(put_elem(vote,1,"n3"),3,{0,8,"n1"}))
+    for _ <- 1..5, do: Replica.deliver_message(r,vote)
+    assert Task.yield(task, 30) == nil
+    Replica.deliver_message(r, {:prepare_ok,"n3",id,round,:empty,nil,nil,0,d})
+    assert {:ok, {:accept,^cmd,3,^d}} = Task.await(task)
+  end
+
+  test "timed-out round cannot be reused and old replies cannot satisfy a fresh query" do
+    r = replica(["n2","n3"])
+    id = {"n2",47}
+    round = {0,1,"n1"}
+    cmd = Types.make_command("candidate", [{:write,"a",1}])
+    d = MapSet.new()
+    task = Task.async(fn -> Replica.query_recovery(r,id,round,50) end)
+    assert_receive {:wire,"n2",{:prepare,"n1",^id,^round}}
+    assert_receive {:wire,"n3",{:prepare,"n1",^id,^round}}
+    assert {:error,{:prepare_timeout,1}} = Task.await(task)
+    assert {:error,{:stale_ballot,^round}} = Replica.query_recovery(r,id,round,100)
+    next = {0,2,"n1"}
+    task = Task.async(fn -> Replica.query_recovery(r,id,next,1000) end)
+    assert_receive {:wire,"n2",{:prepare,"n1",^id,^next}}
+    assert_receive {:wire,"n3",{:prepare,"n1",^id,^next}}
+    Replica.deliver_message(r, {:prepare_ok,"n2",id,round,:accepted,{0,0,"n2"},cmd,3,d})
+    assert Task.yield(task,20) == nil
+    higher = {0,3,"n3"}
+    Replica.deliver_message(r, {:prepare,"n3",id,higher})
+    assert_receive {:wire,"n3",{:prepare_ok,"n1",^id,^higher,:empty,nil,nil,0,^d}}
+    assert {:error,{:fenced,^higher}} = Task.await(task)
+    assert {:error,{:stale_ballot,^higher}} = Replica.query_recovery(r,id,next,100)
+  end
+
+  test "empty quorum never commits a no-op" do
+    r = replica(["n2","n3"])
+    id = {"n2",48}
+    round = {0,1,"n1"}
+    d = MapSet.new()
+    task = Task.async(fn -> Replica.query_recovery(r,id,round,1000) end)
+    assert_receive {:wire,"n2",{:prepare,"n1",^id,^round}}
+    assert_receive {:wire,"n3",{:prepare,"n1",^id,^round}}
+    Replica.deliver_message(r, {:prepare_ok,"n2",id,round,:empty,nil,nil,0,d})
+    assert Task.yield(task,20) == nil
+    Replica.deliver_message(r, {:prepare_ok,"n3",id,round,:empty,nil,nil,0,d})
+    assert {:error,:requires_preaccept_recovery} = Task.await(task)
+    assert Replica.get_instance(r,id) == nil
+    refute_receive {:enqueue_committed,^id,_,_,_},20
+  end
+
+  test "configured rejection and conflicting duplicate replies fence a query" do
+    r = replica(["n2","n3","n4","n5"])
+    id = {"n2",49}
+    round = {0,1,"n1"}
+    assert {:error,:invalid_recovery_request} = Replica.query_recovery(r,id,{0,1,"n2"},100)
+    task = Task.async(fn -> Replica.query_recovery(r,id,round,1000) end)
+    for peer <- ["n2","n3","n4","n5"] do
+      assert_receive {:wire,^peer,{:prepare,"n1",^id,^round}}
+    end
+    assert {:error,:query_in_progress} = Replica.query_recovery(r,id,{0,2,"n1"},100)
+    cmd = Types.make_command("candidate", [{:write,"a",1}])
+    d = MapSet.new()
+    reply = {:prepare_ok,"n2",id,round,:accepted,{0,0,"n2"},cmd,3,d}
+    Replica.deliver_message(r,reply)
+    Replica.deliver_message(r,put_elem(reply,7,4))
+    assert {:error,:conflicting_sender} = Task.await(task)
+    next = {0,2,"n1"}
+    task = Task.async(fn -> Replica.query_recovery(r,id,next,1000) end)
+    assert_receive {:wire,"n2",{:prepare,"n1",^id,^next}}
+    higher = {0,3,"n3"}
+    Replica.deliver_message(r,{:prepare_reject,"outside",id,higher})
+    assert Task.yield(task,20) == nil
+    Replica.deliver_message(r,{:prepare_reject,"n2",id,higher})
+    assert {:error,{:fenced,^higher}} = Task.await(task)
+    assert {:error,{:stale_ballot,^higher}} = Replica.query_recovery(r,id,next,100)
+  end
+
 end
