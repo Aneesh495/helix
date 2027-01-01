@@ -235,13 +235,19 @@ defmodule Helix.ConsensusTest do
       owner = self()
       transport = fn _peer, msg -> send(owner, {:wire, msg}) end
       {:ok, replica} =
-        Replica.start_link(replica_id: "n1", peers: [], execution_queue: owner,
+        Replica.start_link(replica_id: "n1", peers: ["n2"], execution_queue: owner,
           transport_fn: transport)
 
       cmd = Types.make_command("original", [{:write, "k", 1}])
       changed = Types.make_command("late", [{:write, "k", 2}])
-      assert {:ok, id, :committed} = Replica.propose(replica, cmd)
-      assert_receive {:enqueue_committed, ^id, ^cmd, seq, deps}
+      # Finalize through a configured peer so the subsequent late phase
+      # rejection still tests the actual finalized-value boundary.
+      task = Task.async(fn -> Replica.propose(replica, cmd) end)
+      assert_receive {:wire, {:preaccept, "n1", id, initial, ^cmd, seq, deps}}
+      Replica.deliver_message(replica, {:preaccept_ok, "n2", id, initial, seq, deps})
+      assert {:ok, ^id, :committed} = Task.await(task)
+      assert_receive {:enqueue_committed, ^id, ^cmd, ^seq, ^deps}
+      assert_receive {:wire, {:commit, "n1", ^id, ^cmd, ^seq, ^deps}}
       original = Replica.get_instance(replica, id)
       ballot = Ballot.next_ballot(original.ballot, "n2")
 
