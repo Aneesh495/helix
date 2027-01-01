@@ -35,3 +35,28 @@ Local proposals skip already observed or promised instance IDs.
 These are in-memory acceptor-side mechanics. No distributed recovery
 coordinator, quorum recovery selection, durable promise log, authenticated
 transport, or safe no-op decision is established by this implementation.
+
+## Recovering a candidate from a promise quorum
+
+The selector accepts the exact PrepareOK wire tuples, a fixed set of
+distinct member identities, instance ID, and round ballot. It needs
+floor(N/2)+1 distinct configured replies to that same instance and round.
+A repeated identical response contributes once; conflicting duplicate
+responses and replies outside the configured round are errors. A reported
+phase ballot cannot exceed the queried promise.
+
+Among accepted reports, lexicographic maximum of the **last voted**
+ballot determines the candidate, not arrival order or the promise ballot.
+Multiple reports at that maximum must agree on the entire triple. Learned
+committed/executed reports likewise must agree. For example, an accepted
+vote (0, 8, n2) wins over (0, 1, n1) independent of reply order. The
+selection is O(N + D), with D the number of dependency IDs checked;
+the report map requires O(N) entries. Exact duplicate comparison and
+triple equality also inspect their payloads.
+
+A higher preaccept, an empty quorum, and preaccepted-only evidence return
+an explicit unresolved outcome; a classic quorum alone is not a proof of
+safe EPaxos no-op selection. The old unscoped two-argument API now rejects
+input rather than returning an unsafe candidate. The helper consumes native
+replica replies in tests, but no automatic recovery coordinator or durable
+failover is claimed.
