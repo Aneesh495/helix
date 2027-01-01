@@ -150,4 +150,47 @@ defmodule Helix.VoteRoundTest do
     assert {:ok, ^id, :committed} = Task.await(task)
   end
 
+  test "a higher preaccept does not destroy an already accepted value" do
+    r = replica(["n2", "n3"])
+    id = {"n2", 43}
+    low = Ballot.initial("n2")
+    high = Ballot.next_ballot(low, "n3")
+    cmd = Types.make_command("accepted", [{:write, "a", 1}])
+    other = Types.make_command("other", [{:write, "a", 2}])
+    deps = MapSet.new()
+    Replica.deliver_message(r, {:accept, "n2", id, low, cmd, 8, deps})
+    assert_receive {:wire, "n2", {:accept_ok, "n1", ^id, ^low}}
+    Replica.deliver_message(r, {:preaccept, "n3", id, high, other, 9, deps})
+    assert_receive {:wire, "n3", {:preaccept_reject, "n1", ^id, ^low}}
+    assert Replica.get_instance(r, id).command == cmd
+    Replica.deliver_message(r, {:prepare, "n3", id, high})
+    assert_receive {:wire, "n3", {:prepare_ok, "n1", ^id, ^high, :accepted, ^low, ^cmd, 8, ^deps}}
+  end
+
+  test "prepare on a learned decision returns the final triple without inventing a vote" do
+    r = replica(["n2", "n3"])
+    id = {"n2", 44}
+    cmd = Types.make_command("learned", [{:write, "a", 1}])
+    deps = MapSet.new()
+    Replica.deliver_message(r, {:commit, "n2", id, cmd, 8, deps})
+    assert_receive {:enqueue_committed, ^id, ^cmd, 8, ^deps}
+    old = Replica.get_instance(r,id)
+    high = {0, 9, "n3"}
+    Replica.deliver_message(r, {:prepare, "n3", id, high})
+    assert_receive {:wire, "n3", {:prepare_ok, "n1", ^id, ^high, :committed, nil, ^cmd, 8, ^deps}}
+    assert Replica.get_instance(r,id) == old
+    refute_receive {:enqueue_committed, ^id, _, _, _}, 20
+  end
+
+  test "invalid learned instance IDs cannot create instances or terminate the replica" do
+    r = replica(["n2", "n3"])
+    cmd = Types.make_command("malformed", [{:write, "a", 1}])
+    for id <- [{"outside", 1}, {"n2", -1}, :bad] do
+      Replica.deliver_message(r, {:commit, "n2", id, cmd, 8, MapSet.new()})
+      assert Replica.get_instance(r,id) == nil
+    end
+    assert Process.alive?(r)
+    refute_receive {:enqueue_committed, _, _, _, _}, 20
+  end
+
 end

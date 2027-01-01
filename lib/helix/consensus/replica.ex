@@ -243,7 +243,7 @@ defmodule Helix.Consensus.Replica do
         {:noreply, state}
 
       local_inst == nil or
-          (local_inst.status not in [:committed, :executed] and
+          (local_inst.status == :preaccepted and
              Ballot.compare(ballot, local_inst.ballot) == :gt) ->
         # Peer calculates its local conflicts
         {local_deps, local_seq} =

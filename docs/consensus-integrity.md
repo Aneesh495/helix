@@ -26,7 +26,8 @@ changes the voted command, sequence, dependency set, or ballot. PrepareOK
 returns the requested ballot, local status, last voted ballot (only for
 preaccepted/accepted states), and the observed triple. An unseen instance
 returns an explicit empty state with no vote. Older Prepare, PreAccept and
-Accept requests cannot cross the fence. A higher promise also releases a
+Accept requests cannot cross the fence. A higher PreAccept must not erase an
+already accepted value; recovery of that value uses an explicit Accept. A higher promise also releases a
 local waiting caller as outcome unknown, not aborted. Finalized triples
 remain immutable; the legacy Commit message does not carry a ballot.
 Local proposals skip already observed or promised instance IDs.
