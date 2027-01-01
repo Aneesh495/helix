@@ -22,7 +22,10 @@ defmodule Helix.Consensus.Replica do
     instances: %{},
     conflict_detector: nil,
     ballot: nil,
-    transport_fn: nil
+    transport_fn: nil,
+    rejected_phase_requests: 0,
+    conflicting_commits: 0,
+    last_conflict: nil
   ]
 
   @type t :: %__MODULE__{
@@ -34,7 +37,10 @@ defmodule Helix.Consensus.Replica do
           instances: %{Types.instance_id() => Instance.t()},
           conflict_detector: ConflictDetector.t(),
           ballot: Ballot.t(),
-          transport_fn: (term(), term() -> any()) | nil
+          transport_fn: (term(), term() -> any()) | nil,
+          rejected_phase_requests: non_neg_integer(),
+          conflicting_commits: non_neg_integer(),
+          last_conflict: map() | nil
         }
 
   # Client API
@@ -69,6 +75,9 @@ defmodule Helix.Consensus.Replica do
   def deliver_message(server, msg) do
     GenServer.cast(server, {:msg, msg})
   end
+
+  @doc "Returns bounded local diagnostics for inconsistent learned decisions and rejected phase requests."
+  def get_integrity_stats(server), do: GenServer.call(server, :integrity_stats)
 
   # Server Callbacks
 
@@ -153,6 +162,11 @@ defmodule Helix.Consensus.Replica do
     {:reply, Map.get(state.instances, instance_id), state}
   end
 
+  def handle_call(:integrity_stats, _from, state) do
+    {:reply, %{rejected_phase_requests: state.rejected_phase_requests,
+      conflicting_commits: state.conflicting_commits, last_conflict: state.last_conflict}, state}
+  end
+
   @impl true
   def handle_cast({:msg, msg}, state) do
     handle_consensus_message(msg, state)
@@ -169,6 +183,9 @@ defmodule Helix.Consensus.Replica do
     local_inst = Map.get(state.instances, inst_id)
 
     cond do
+      not valid_phase_sender?(state, from, ballot, inst_id) ->
+        {:noreply, %{state | rejected_phase_requests: state.rejected_phase_requests + 1}}
+
       local_inst != nil and local_inst.ballot == ballot and
           local_inst.status == :preaccepted and local_inst.leader == from and
           local_inst.command == cmd and is_nil(local_inst.caller) ->
@@ -281,6 +298,9 @@ defmodule Helix.Consensus.Replica do
     local_inst = Map.get(state.instances, inst_id)
 
     cond do
+      not valid_phase_sender?(state, from, ballot, inst_id) ->
+        {:noreply, %{state | rejected_phase_requests: state.rejected_phase_requests + 1}}
+
       local_inst != nil and local_inst.ballot == ballot and
           local_inst.status == :accepted and local_inst.leader == from and
           local_inst.command == cmd and local_inst.seq == seq and
@@ -380,10 +400,21 @@ defmodule Helix.Consensus.Replica do
     # Learn only from configured peers, using the same fixed membership as
     # vote replies. This is an identity check, not transport authentication.
     # An already finalized command is immutable and never enqueued twice.
-    if from not in state.peers or
-         (local_inst != nil and local_inst.status in [:committed, :executed]) do
-      {:noreply, state}
-    else
+    cond do
+      from not in state.peers ->
+        {:noreply, state}
+
+      local_inst != nil and local_inst.status in [:committed, :executed] ->
+        if local_inst.command === cmd and local_inst.seq === seq and local_inst.deps === deps do
+          {:noreply, state}
+        else
+          # Retain the first finalized triple and surface the contradiction.
+          # No payload is overwritten, dispatched or retained in diagnostics.
+          {:noreply, %{state | conflicting_commits: state.conflicting_commits + 1,
+            last_conflict: %{sender: from, instance_id: inst_id}}}
+        end
+
+      true ->
       new_detector = ConflictDetector.record(state.conflict_detector, inst_id, cmd, seq)
 
       inst =
@@ -421,6 +452,18 @@ defmodule Helix.Consensus.Replica do
   # A transport target is not a voting identity. Named IDs keep the legacy
   # route; PID transport targets require an explicit ID association.
   defp member_id?(id), do: is_binary(id) or (is_integer(id) and id >= 0)
+
+  # Identity and structural validation only: a real network must separately
+  # authenticate the sender. The ballot owner is the coordinator for this
+  # request, while recovery may operate on another member's instance.
+  defp valid_phase_sender?(state, from, {epoch, counter, owner}, {origin, sequence})
+       when is_integer(epoch) and epoch >= 0 and is_integer(counter) and counter >= 0 and
+              is_integer(sequence) and sequence >= 0 do
+    member_id?(from) and from in state.peers and owner === from and
+      member_id?(origin) and origin in [state.replica_id | state.peers]
+  end
+
+  defp valid_phase_sender?(_state, _from, _ballot, _instance), do: false
 
   defp peer_membership(peers, replica_id) when is_list(peers) do
     if member_id?(replica_id) do
