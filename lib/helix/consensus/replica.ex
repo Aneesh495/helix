@@ -20,6 +20,7 @@ defmodule Helix.Consensus.Replica do
     :execution_queue,
     instance_counter: 1,
     instances: %{},
+    promises: %{},
     conflict_detector: nil,
     ballot: nil,
     transport_fn: nil,
@@ -35,6 +36,7 @@ defmodule Helix.Consensus.Replica do
           execution_queue: pid() | atom() | nil,
           instance_counter: pos_integer(),
           instances: %{Types.instance_id() => Instance.t()},
+          promises: %{Types.instance_id() => Ballot.t()},
           conflict_detector: ConflictDetector.t(),
           ballot: Ballot.t(),
           transport_fn: (term(), term() -> any()) | nil,
@@ -109,7 +111,9 @@ defmodule Helix.Consensus.Replica do
 
   @impl true
   def handle_call({:propose, command}, from, state) do
-    inst_id = {state.replica_id, state.instance_counter}
+    # A recovered or promised local slot must not be reused by a new command.
+    counter = next_free_instance(state, state.instance_counter)
+    inst_id = {state.replica_id, counter}
     {deps, seq} = ConflictDetector.find_conflicts(state.conflict_detector, command, inst_id)
 
     # Record local conflict
@@ -131,7 +135,7 @@ defmodule Helix.Consensus.Replica do
       {:noreply,
        %{
          state
-         | instance_counter: state.instance_counter + 1,
+         | instance_counter: counter + 1,
            instances: new_instances,
            conflict_detector: new_detector
        }}
@@ -150,7 +154,7 @@ defmodule Helix.Consensus.Replica do
       {:noreply,
        %{
          state
-         | instance_counter: state.instance_counter + 1,
+         | instance_counter: counter + 1,
            instances: final_instances,
            conflict_detector: new_detector
        }}
@@ -179,12 +183,55 @@ defmodule Helix.Consensus.Replica do
 
   # Consensus Protocol Message Dispatcher
 
-  defp handle_consensus_message({:preaccept, from, inst_id, ballot, cmd, seq, deps}, state) do
-    local_inst = Map.get(state.instances, inst_id)
+  defp handle_consensus_message({:prepare, from, inst_id, ballot}, state) do
+    inst = Map.get(state.instances, inst_id)
+    promised = promised_ballot(state, inst_id, inst)
 
     cond do
       not valid_phase_sender?(state, from, ballot, inst_id) ->
         {:noreply, %{state | rejected_phase_requests: state.rejected_phase_requests + 1}}
+
+      promised != nil and Ballot.compare(ballot, promised) == :lt ->
+        send_to_peer(state, from, {:prepare_reject, state.replica_id, inst_id, promised})
+        {:noreply, state}
+
+      true ->
+        # Promise only: never turn a prepare into a vote or a learned decision.
+        {status, voted, cmd, seq, deps} =
+          case inst do
+            nil -> {:empty, nil, nil, 0, MapSet.new()}
+            %Instance{status: status} when status in [:committed, :executed] ->
+              # The legacy commit message carries no decision ballot.
+              {status, nil, inst.command, inst.seq, inst.deps}
+            _ -> {inst.status, inst.ballot, inst.command, inst.seq, inst.deps}
+          end
+
+        instances =
+          if inst != nil and inst.caller != nil and Ballot.compare(ballot, inst.ballot) == :gt do
+            GenServer.reply(inst.caller, {:error, {:outcome_unknown, inst_id}})
+            fenced = %{inst | caller: nil, preaccept_replies: [], accept_replies: MapSet.new()}
+            Map.put(state.instances, inst_id, fenced)
+          else
+            state.instances
+          end
+
+        send_to_peer(state, from, {:prepare_ok, state.replica_id, inst_id, ballot,
+          status, voted, cmd, seq, deps})
+        {:noreply, %{state | instances: instances, promises: Map.put(state.promises, inst_id, ballot)}}
+    end
+  end
+
+  defp handle_consensus_message({:preaccept, from, inst_id, ballot, cmd, seq, deps}, state) do
+    local_inst = Map.get(state.instances, inst_id)
+    promised = promised_ballot(state, inst_id, local_inst)
+
+    cond do
+      not valid_phase_sender?(state, from, ballot, inst_id) ->
+        {:noreply, %{state | rejected_phase_requests: state.rejected_phase_requests + 1}}
+
+      promised != nil and Ballot.compare(ballot, promised) == :lt ->
+        send_to_peer(state, from, {:preaccept_reject, state.replica_id, inst_id, promised})
+        {:noreply, state}
 
       local_inst != nil and local_inst.ballot == ballot and
           local_inst.status == :preaccepted and local_inst.leader == from and
@@ -196,7 +243,7 @@ defmodule Helix.Consensus.Replica do
         {:noreply, state}
 
       local_inst == nil or
-          (local_inst.status not in [:committed, :executed] and
+          (local_inst.status == :preaccepted and
              Ballot.compare(ballot, local_inst.ballot) == :gt) ->
         # Peer calculates its local conflicts
         {local_deps, local_seq} =
@@ -223,7 +270,7 @@ defmodule Helix.Consensus.Replica do
         {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
       true ->
         # Ballot rejection
-        reject_msg = {:preaccept_reject, state.replica_id, inst_id, local_inst.ballot}
+        reject_msg = {:preaccept_reject, state.replica_id, inst_id, promised}
         send_to_peer(state, from, reject_msg)
         {:noreply, state}
     end
@@ -296,10 +343,15 @@ defmodule Helix.Consensus.Replica do
 
   defp handle_consensus_message({:accept, from, inst_id, ballot, cmd, seq, deps}, state) do
     local_inst = Map.get(state.instances, inst_id)
+    promised = promised_ballot(state, inst_id, local_inst)
 
     cond do
       not valid_phase_sender?(state, from, ballot, inst_id) ->
         {:noreply, %{state | rejected_phase_requests: state.rejected_phase_requests + 1}}
+
+      promised != nil and Ballot.compare(ballot, promised) == :lt ->
+        send_to_peer(state, from, {:accept_reject, state.replica_id, inst_id, promised})
+        {:noreply, state}
 
       local_inst != nil and local_inst.ballot == ballot and
           local_inst.status == :accepted and local_inst.leader == from and
@@ -328,7 +380,7 @@ defmodule Helix.Consensus.Replica do
         send_to_peer(state, from, {:accept_ok, state.replica_id, inst_id, ballot})
         {:noreply, %{state | instances: new_instances, conflict_detector: new_detector}}
       true ->
-        send_to_peer(state, from, {:accept_reject, state.replica_id, inst_id, local_inst.ballot})
+        send_to_peer(state, from, {:accept_reject, state.replica_id, inst_id, promised})
         {:noreply, state}
     end
   end
@@ -372,7 +424,8 @@ defmodule Helix.Consensus.Replica do
   defp handle_consensus_message({kind, from, inst_id, higher}, state)
        when kind in [:preaccept_reject, :accept_reject] and
               is_tuple(higher) and tuple_size(higher) == 3 and
-              is_integer(elem(higher, 0)) and is_integer(elem(higher, 1)) do
+              is_integer(elem(higher, 0)) and elem(higher, 0) >= 0 and
+              is_integer(elem(higher, 1)) and elem(higher, 1) >= 0 do
     case {Map.get(state.instances, inst_id), from in state.peers} do
       {%Instance{leader: leader, caller: caller} = inst, true}
       when leader == state.replica_id and not is_nil(caller) ->
@@ -383,9 +436,10 @@ defmodule Helix.Consensus.Replica do
              Ballot.compare(higher, inst.ballot) == :gt do
           GenServer.reply(caller, {:error, {:outcome_unknown, inst_id}})
           # A rejection does not prove that no peer committed the value.
-          fenced = %{inst | ballot: higher, caller: nil,
+          fenced = %{inst | caller: nil,
             preaccept_replies: [], accept_replies: MapSet.new()}
-          {:noreply, %{state | instances: Map.put(state.instances, inst_id, fenced)}}
+          {:noreply, %{state | instances: Map.put(state.instances, inst_id, fenced),
+            promises: Map.put(state.promises, inst_id, higher)}}
         else
           {:noreply, state}
         end
@@ -401,7 +455,7 @@ defmodule Helix.Consensus.Replica do
     # vote replies. This is an identity check, not transport authentication.
     # An already finalized command is immutable and never enqueued twice.
     cond do
-      from not in state.peers ->
+      from not in state.peers or not valid_instance?(state, inst_id) ->
         {:noreply, state}
 
       local_inst != nil and local_inst.status in [:committed, :executed] ->
@@ -448,6 +502,27 @@ defmodule Helix.Consensus.Replica do
   end
 
   # Helper Functions
+
+  defp promised_ballot(state, id, inst) do
+    saved = Map.get(state.promises, id)
+    cond do
+      inst == nil -> saved
+      saved == nil -> inst.ballot
+      Ballot.dominates?(saved, inst.ballot) -> saved
+      true -> inst.ballot
+    end
+  end
+
+  defp next_free_instance(state, counter) do
+    id = {state.replica_id, counter}
+    if Map.has_key?(state.instances, id) or Map.has_key?(state.promises, id),
+      do: next_free_instance(state, counter + 1), else: counter
+  end
+
+  defp valid_instance?(state, {origin, sequence}) when is_integer(sequence) and sequence >= 0,
+    do: member_id?(origin) and origin in [state.replica_id | state.peers]
+
+  defp valid_instance?(_state, _id), do: false
 
   # A transport target is not a voting identity. Named IDs keep the legacy
   # route; PID transport targets require an explicit ID association.

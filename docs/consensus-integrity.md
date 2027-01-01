@@ -16,3 +16,22 @@ a quorum, authenticated network origin or Byzantine safety.
 
 The native actor controls test rejected requests and a valid recovery sender,
 then exact replay and three distinct conflicting triples after finalization.
+
+## Local prepare promise
+
+For an instance, the promise is the greater of the last local phase ballot
+and a separately stored prepare/rejection fence. A Prepare for a configured
+member's instance at or above that fence records the new promise, but never
+changes the voted command, sequence, dependency set, or ballot. PrepareOK
+returns the requested ballot, local status, last voted ballot (only for
+preaccepted/accepted states), and the observed triple. An unseen instance
+returns an explicit empty state with no vote. Older Prepare, PreAccept and
+Accept requests cannot cross the fence. A higher PreAccept must not erase an
+already accepted value; recovery of that value uses an explicit Accept. A higher promise also releases a
+local waiting caller as outcome unknown, not aborted. Finalized triples
+remain immutable; the legacy Commit message does not carry a ballot.
+Local proposals skip already observed or promised instance IDs.
+
+These are in-memory acceptor-side mechanics. No distributed recovery
+coordinator, quorum recovery selection, durable promise log, authenticated
+transport, or safe no-op decision is established by this implementation.
