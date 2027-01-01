@@ -307,21 +307,95 @@ defmodule Helix.ConsensusTest do
     end
   end
 
+  @members ["n1", "n2", "n3"]
+  @slot {"n1", 5}
+  @round {0, 9, "n3"}
+
+  defp promise(from, status, voted, cmd, seq, deps \\ MapSet.new()) do
+    {:prepare_ok, from, @slot, @round, status, voted, cmd, seq, deps}
+  end
+
   describe "Recovery Logic" do
-    test "adopts committed instance during recovery" do
-      cmd = Types.make_command("tx", [{:write, "k", 1}])
-
-      replies = [
-        %{status: :preaccepted, cmd: cmd, seq: 1, deps: MapSet.new()},
-        %{status: :committed, cmd: cmd, seq: 1, deps: MapSet.new()}
-      ]
-
-      assert {:commit, ^cmd, 1, _} = Recovery.decide_recovery_state(replies, 3)
+    test "legacy unscoped responses cannot authorize a decision" do
+      old = Types.make_command("old", [{:write, "k", 1}])
+      new = Types.make_command("new", [{:write, "k", 2}])
+      replies = [%{status: :accepted, ballot: {0, 1, "n1"}, cmd: old, seq: 3, deps: MapSet.new()},
+                 %{status: :accepted, ballot: {0, 8, "n2"}, cmd: new, seq: 7, deps: MapSet.new()}]
+      assert {:error, :membership_required} = Recovery.decide_recovery_state(replies, 3)
+      assert {:error, :membership_required} = Recovery.decide_recovery_state([], 3)
     end
 
-    test "decides noop if no replica observed instance" do
-      replies = []
-      assert {:noop} = Recovery.decide_recovery_state(replies, 3)
+    test "chooses the highest accepted ballot regardless of arrival order" do
+      old = Types.make_command("old", [{:write, "k", 1}])
+      new = Types.make_command("new", [{:write, "k", 2}])
+      low = promise("n1", :accepted, {0, 1, "n1"}, old, 3)
+      high = promise("n2", :accepted, {0, 8, "n2"}, new, 7, MapSet.new([{"n1", 2}]))
+      empty = promise("n3", :empty, nil, nil, 0)
+      expected = {:accept, new, 7, MapSet.new([{"n1", 2}])}
+      for a <- [low, high, empty], b <- [low, high, empty] -- [a] do
+        [c] = [low, high, empty] -- [a,b]
+        assert Recovery.decide_recovery_state([a,b,c], @members, @slot, @round) == expected
+      end
+    end
+
+    test "requires distinct fixed members answering the exact instance and ballot" do
+      cmd = Types.make_command("tx", [{:write, "k", 1}])
+      a = promise("n1", :accepted, {0,1,"n1"}, cmd, 1)
+      b = promise("n2", :empty, nil, nil, 0)
+      assert {:error, :insufficient_quorum} = Recovery.decide_recovery_state([a,a], @members,@slot,@round)
+      assert {:error, :invalid_reply} = Recovery.decide_recovery_state([a,put_elem(b,1,"out")], @members,@slot,@round)
+      assert {:error, :invalid_reply} = Recovery.decide_recovery_state([a,put_elem(b,2,{"n1",6})], @members,@slot,@round)
+      assert {:error, :invalid_reply} = Recovery.decide_recovery_state([a,put_elem(b,3,{0,8,"n3"})], @members,@slot,@round)
+      assert {:error, :invalid_reply} = Recovery.decide_recovery_state([a,put_elem(a,5,{0,10,"n3"}),b], @members,@slot,@round)
+      assert {:error, :invalid_membership} = Recovery.decide_recovery_state([a,b], ["n1","n1","n3"],@slot,@round)
+      assert {:accept,^cmd,1,_} = Recovery.decide_recovery_state([a,a,b], @members,@slot,@round)
+      assert {:error, :conflicting_sender} = Recovery.decide_recovery_state([a,put_elem(a,7,2),b], @members,@slot,@round)
+    end
+
+    test "contradictory highest accepted and finalized triples are not recoverable" do
+      first = Types.make_command("first", [{:write, "k", 1}])
+      other = Types.make_command("other", [{:write, "k", 2}])
+      ballot = {0, 6, "n2"}
+      a = promise("n1", :accepted, ballot, first, 1)
+      b = promise("n2", :accepted, ballot, other, 1)
+      assert {:error, :conflicting_accepted} = Recovery.decide_recovery_state([a,b], @members,@slot,@round)
+      c = promise("n1", :committed, nil, first, 1)
+      d = promise("n2", :executed, nil, other, 1)
+      assert {:error, :conflicting_committed} = Recovery.decide_recovery_state([c,d],@members,@slot,@round)
+      e = promise("n2", :executed, nil, first, 1)
+      assert {:commit,^first,1,_} = Recovery.decide_recovery_state([c,e],@members,@slot,@round)
+    end
+
+    test "does not manufacture no-op or preaccept recovery from partial evidence" do
+      cmd = Types.make_command("pre", [{:write, "k", 1}])
+      a = promise("n1", :empty, nil, nil, 0)
+      b = promise("n2", :empty, nil, nil, 0)
+      assert {:error, :requires_preaccept_recovery} = Recovery.decide_recovery_state([a,b],@members,@slot,@round)
+      p = promise("n2", :preaccepted, {0, 8, "n2"}, cmd, 2)
+      assert {:error, :requires_preaccept_recovery} = Recovery.decide_recovery_state([a,p],@members,@slot,@round)
+      accepted = promise("n1", :accepted, {0, 1, "n1"}, cmd, 1)
+      assert {:error, :requires_preaccept_recovery} = Recovery.decide_recovery_state([accepted,p],@members,@slot,@round)
+      assert {:error, :membership_required} = Recovery.decide_recovery_state([], 3)
+      assert {:error, :membership_required} = Recovery.decide_recovery_state([%{status: :committed, cmd: cmd, seq: 1, deps: MapSet.new()}], 3)
+    end
+
+    test "consumes the actual prepare replies from two native replica actors" do
+      observer = self()
+      transport = fn peer, msg -> send(observer, {:wire, peer, msg}) end
+      {:ok, r1} = Replica.start_link(replica_id: "n1", peers: ["n2","n3"], transport_fn: transport)
+      {:ok, r2} = Replica.start_link(replica_id: "n2", peers: ["n1","n3"], transport_fn: transport)
+      low = Types.make_command("low", [{:write, "k", 1}])
+      high = Types.make_command("high", [{:write, "k", 2}])
+      deps = MapSet.new([{"n1", 2}])
+      Replica.deliver_message(r1, {:accept,"n2",@slot,{0,1,"n2"},low,3,MapSet.new()})
+      Replica.deliver_message(r2, {:accept,"n1",@slot,{0,8,"n1"},high,7,deps})
+      assert_receive {:wire,"n2",{:accept_ok,"n1",@slot,{0,1,"n2"}}}
+      assert_receive {:wire,"n1",{:accept_ok,"n2",@slot,{0,8,"n1"}}}
+      Replica.deliver_message(r1,{:prepare,"n3",@slot,@round})
+      Replica.deliver_message(r2,{:prepare,"n3",@slot,@round})
+      assert_receive {:wire,"n3",{:prepare_ok,"n1",@slot,@round,:accepted,_,_,_,_}=one}
+      assert_receive {:wire,"n3",{:prepare_ok,"n2",@slot,@round,:accepted,_,_,_,_}=two}
+      assert {:accept,^high,7,^deps} = Recovery.decide_recovery_state([one,two],@members,@slot,@round)
     end
   end
 end

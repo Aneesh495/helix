@@ -1,72 +1,117 @@
 defmodule Helix.Consensus.Recovery do
   @moduledoc """
-  Explicit recovery protocol for Egalitarian Paxos instances.
-  Enforces safety during coordinator failover by querying classic quorums
-  with incremented ballots and completing committed, accepted, or preaccepted states.
+  Conservative, side-effect-free selection from a fixed-membership PrepareOK quorum.
+
+  This module does not send Prepare/Accept/Commit messages or establish
+  authenticated, durable recovery. In particular, empty and preaccepted-only
+  evidence requires a separate EPaxos recovery procedure.
   """
 
-  alias Helix.Core.Types
-  alias Helix.Consensus.Ballot
+  alias Helix.Consensus.{Ballot, Quorum}
+
+  @doc "Unscoped legacy replies cannot establish a valid recovery quorum."
+  def decide_recovery_state(_replies, _cluster_size), do: {:error, :membership_required}
 
   @doc """
-  Decides the recovery action based on PrepareOK replies from a classic quorum.
-  Returns {:commit, cmd, seq, deps}, {:accept, cmd, seq, deps}, or {:noop}.
+  Selects a candidate triple from exact-round PrepareOK responses.
+
+  A distinct majority of configured replicas is required. Exact duplicate
+  replies are counted once; contradictory and malformed replies fail closed.
+  Returns a candidate :commit or :accept triple, not a committed decision.
   """
-  @spec decide_recovery_state(list(map()), pos_integer()) ::
-          {:commit, Types.command(), non_neg_integer(), MapSet.t()}
-          | {:accept, Types.command(), non_neg_integer(), MapSet.t()}
-          | {:noop}
-  def decide_recovery_state(replies, cluster_size) when is_list(replies) do
-    # 1. If any replica had already committed, commit that state immediately
-    committed_reply = Enum.find(replies, fn r -> r.status == :committed end)
-
-    if committed_reply do
-      {:commit, committed_reply.cmd, committed_reply.seq, committed_reply.deps}
+  def decide_recovery_state(replies, members, instance, round) do
+    with :ok <- validate_context(members, instance, round),
+         {:ok, votes} <- collect(replies, members, instance, round),
+         true <- map_size(votes) >= Quorum.classic_size(length(members)) do
+      choose(Map.values(votes))
     else
-      # 2. Check for accepted replies
-      accepted_replies = Enum.filter(replies, fn r -> r.status == :accepted end)
+      false -> {:error, :insufficient_quorum}
+      {:error, _} = error -> error
+    end
+  end
 
-      if length(accepted_replies) > 0 do
-        # Select the accepted reply with the highest ballot
-        highest =
-          Enum.max_by(
-            accepted_replies,
-            fn r ->
-              r.ballot
-            end,
-            fn b1, b2 -> Ballot.compare(b1, b2) != :gt end
-          )
+  defp member_id?(id), do: is_binary(id) or (is_integer(id) and id >= 0)
 
-        {:accept, highest.cmd, highest.seq, highest.deps}
-      else
-        # 3. Check preaccepted replies
-        preaccepted_replies = Enum.filter(replies, fn r -> r.status == :preaccepted end)
-        f = div(cluster_size - 1, 2)
+  defp instance?(members, {origin, seq}) when is_integer(seq) and seq >= 0,
+    do: origin in members
+  defp instance?(_, _), do: false
 
-        if length(preaccepted_replies) >= f and f > 0 do
-          first = hd(preaccepted_replies)
+  defp ballot?(members, {epoch, counter, owner})
+       when is_integer(epoch) and epoch >= 0 and is_integer(counter) and counter >= 0,
+    do: owner in members
+  defp ballot?(_, _), do: false
 
-          all_match =
-            Enum.all?(preaccepted_replies, fn r ->
-              r.seq == first.seq and MapSet.equal?(r.deps, first.deps)
-            end)
+  defp validate_context(members, instance, round) when is_list(members) do
+    if members != [] and Enum.all?(members, &member_id?/1) and
+         length(members) == MapSet.size(MapSet.new(members)) and
+         instance?(members, instance) and ballot?(members, round),
+      do: :ok, else: {:error, :invalid_membership}
+  end
+  defp validate_context(_, _, _), do: {:error, :invalid_membership}
 
-          if all_match do
-            {:accept, first.cmd, first.seq, first.deps}
-          else
-            # Differing preaccepts: take union of deps and max seq
-            max_seq = Enum.map(preaccepted_replies, & &1.seq) |> Enum.max()
-
-            merged_deps =
-              Enum.reduce(preaccepted_replies, MapSet.new(), &MapSet.union(&2, &1.deps))
-
-            {:accept, first.cmd, max_seq, merged_deps}
+  defp collect(replies, members, instance, round) when is_list(replies) do
+    Enum.reduce_while(replies, {:ok, %{}}, fn
+      {:prepare_ok, from, id, ballot, status, voted, cmd, seq, deps}, {:ok, acc} ->
+        if from in members and id === instance and ballot === round and
+             valid_report?(status, voted, cmd, seq, deps, members, round) do
+          report = %{status: status, voted: voted, cmd: cmd, seq: seq, deps: deps}
+          case Map.fetch(acc, from) do
+            :error -> {:cont, {:ok, Map.put(acc, from, report)}}
+            {:ok, ^report} -> {:cont, {:ok, acc}}
+            {:ok, _} -> {:halt, {:error, :conflicting_sender}}
           end
         else
-          # No replica had seen this instance, safe to commit a no-op
-          {:noop}
+          {:halt, {:error, :invalid_reply}}
         end
+      _, _ -> {:halt, {:error, :invalid_reply}}
+    end)
+  end
+  defp collect(_, _, _, _), do: {:error, :invalid_reply}
+
+  defp valid_report?(:empty, nil, nil, 0, %MapSet{} = deps, _, _),
+    do: MapSet.size(deps) == 0
+
+  defp valid_report?(status, voted, cmd, seq, %MapSet{} = deps, members, round)
+       when is_map(cmd) and is_integer(seq) and seq >= 0 do
+    valid_deps = Enum.all?(deps, &instance?(members, &1))
+    valid_deps and
+      case status do
+        s when s in [:committed, :executed] -> is_nil(voted)
+        s when s in [:accepted, :preaccepted] ->
+          ballot?(members, voted) and Ballot.dominates?(round, voted)
+        _ -> false
       end
+  end
+  defp valid_report?(_, _, _, _, _, _, _), do: false
+
+  defp triple(v), do: {v.cmd, v.seq, v.deps}
+
+  defp consistent(votes, action, error) do
+    [{cmd, seq, deps} | rest] = Enum.map(votes, &triple/1)
+    if Enum.all?(rest, &(&1 === {cmd, seq, deps})),
+      do: {action, cmd, seq, deps}, else: {:error, error}
+  end
+
+  defp choose(votes) do
+    committed = Enum.filter(votes, &(&1.status in [:committed, :executed]))
+    accepted = Enum.filter(votes, &(&1.status == :accepted))
+    cond do
+      committed != [] ->
+        consistent(committed, :commit, :conflicting_committed)
+      accepted != [] ->
+        highest = Enum.reduce(accepted, fn v, best ->
+          if Ballot.compare(v.voted, best.voted) == :gt, do: v, else: best
+        end).voted
+        # A later preaccept needs the still-unimplemented EPaxos intersection
+        # reasoning; don't silently replace it with a classical-Paxos guess.
+        if Enum.any?(votes, &(&1.status == :preaccepted and Ballot.compare(&1.voted, highest) == :gt)) do
+          {:error, :requires_preaccept_recovery}
+        else
+          candidates = Enum.filter(accepted, &(&1.voted === highest))
+          consistent(candidates, :accept, :conflicting_accepted)
+        end
+      true ->
+        {:error, :requires_preaccept_recovery}
     end
   end
 end
