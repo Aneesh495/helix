@@ -29,6 +29,93 @@ defmodule Helix.NetTest do
     end
   end
 
+  describe "Request-bound synchronous client responses" do
+    test "a valid proof for another key cannot answer the requested key" do
+      tree = SMT.new() |> SMT.put("requested", 1) |> SMT.put("other", 2)
+      other = Helix.Core.MerkleProof.generate(tree, "other")
+      assert {:ok, _} = Helix.Core.MerkleProof.verify(other, SMT.root_hash(tree))
+      {client, peer} = response_peer(fn _, corr, _ ->
+        Codec.encode(:smt_proof_response, corr, other)
+      end)
+
+      assert {:error, :invalid_proof} =
+               Client.get_verified_proof(client, "requested", SMT.root_hash(tree))
+      Client.close(client)
+      Task.await(peer)
+    end
+
+    test "wrong correlation and wrong opcode are not successful responses" do
+      for {kind, expected} <- [{:correlation, :unexpected_correlation}, {:opcode, :unexpected_opcode}] do
+        {client, peer} = response_peer(fn _, corr, _ ->
+          case kind do
+            :correlation -> Codec.encode(:pong, corr + 1, %{status: :ok})
+            :opcode -> Codec.encode(:key_value, corr, %{status: :ok})
+          end
+        end)
+        assert {:error, ^expected} = Client.ping(client)
+        assert {:error, _} = Client.ping(client)
+        Task.await(peer)
+      end
+    end
+
+    test "valid sequential requests have distinct correlation IDs" do
+      parent = self()
+      {client, peer} = response_peer(fn _, corr, _ ->
+        send(parent, {:seen_correlation, corr})
+        Codec.encode(:pong, corr, %{status: :ok})
+      end, 2)
+      assert {:ok, %{status: :ok}} = Client.ping(client)
+      assert {:ok, %{status: :ok}} = Client.ping(client)
+      assert_receive {:seen_correlation, first}
+      assert_receive {:seen_correlation, second}
+      assert first != second
+      Client.close(client)
+      Task.await(peer)
+    end
+
+    test "a transaction abort and wrong key response cannot become successes" do
+      {client, peer} = response_peer(fn _, corr, _ ->
+        Codec.encode(:tx_aborted, corr, %{reason: :rejected})
+      end)
+      assert {:error, %{reason: :rejected}} =
+               Client.propose(client, Types.make_command("abort", [{:write, "x", 1}]))
+      Client.close(client)
+      Task.await(peer)
+
+      {client, peer} = response_peer(fn _, corr, _ ->
+        Codec.encode(:key_value, corr, %{key: "other", value: 7, found: true})
+      end)
+      assert {:error, :mismatched_key} = Client.get(client, "requested")
+      Client.close(client)
+      Task.await(peer)
+    end
+  end
+
+  defp response_peer(reply, count \\ 1) do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+    peer = Task.async(fn ->
+      {:ok, socket} = :gen_tcp.accept(listener, 2000)
+      :gen_tcp.close(listener)
+      for _ <- 1..count do
+        {op, corr, payload} = request_frame(socket, <<>>)
+        :ok = :gen_tcp.send(socket, reply.(op, corr, payload))
+      end
+      :gen_tcp.close(socket)
+    end)
+    {:ok, client} = Client.connect("127.0.0.1", port)
+    {client, peer}
+  end
+
+  defp request_frame(socket, buffer) do
+    case Codec.decode(buffer) do
+      {:ok, op, corr, payload, <<>>} -> {op, corr, payload}
+      {:error, :incomplete} ->
+        {:ok, chunk} = :gen_tcp.recv(socket, 0, 2000)
+        request_frame(socket, buffer <> chunk)
+    end
+  end
+
   describe "Server and Client SDK End-to-End" do
     test "connects, pings, proposes transactions, and verifies SMT state proofs" do
       # Prepare initial SMT with sample key
