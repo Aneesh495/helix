@@ -307,13 +307,22 @@ defmodule Helix.ConsensusTest do
     end
   end
 
-  describe "Recovery Logic" do
-    @members ["n1", "n2", "n3"]
-    @slot {"n1", 5}
-    @round {0, 9, "n3"}
+  @members ["n1", "n2", "n3"]
+  @slot {"n1", 5}
+  @round {0, 9, "n3"}
 
-    defp promise(from, status, voted, cmd, seq, deps \\ MapSet.new()) do
-      {:prepare_ok, from, @slot, @round, status, voted, cmd, seq, deps}
+  defp promise(from, status, voted, cmd, seq, deps \\ MapSet.new()) do
+    {:prepare_ok, from, @slot, @round, status, voted, cmd, seq, deps}
+  end
+
+  describe "Recovery Logic" do
+    test "legacy unscoped responses cannot authorize a decision" do
+      old = Types.make_command("old", [{:write, "k", 1}])
+      new = Types.make_command("new", [{:write, "k", 2}])
+      replies = [%{status: :accepted, ballot: {0, 1, "n1"}, cmd: old, seq: 3, deps: MapSet.new()},
+                 %{status: :accepted, ballot: {0, 8, "n2"}, cmd: new, seq: 7, deps: MapSet.new()}]
+      assert {:error, :membership_required} = Recovery.decide_recovery_state(replies, 3)
+      assert {:error, :membership_required} = Recovery.decide_recovery_state([], 3)
     end
 
     test "chooses the highest accepted ballot regardless of arrival order" do
